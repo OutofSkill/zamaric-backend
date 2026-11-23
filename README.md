@@ -90,6 +90,7 @@ Das Schema steht als SQL in `supabase/migrations/`. Jede Migration wird einmal i
 | `20261115180000_r2_dev_checks` | Prüfungen der Entwicklerseite mit Dateiliste aus R2 (`integrity_report(files)` mit neuen Prüfungen `file_unknown` und `file_empty`, `missing_files(files)`, `storage_usage(files)`, `largest_files(files, max_rows)`), alte Fassungen ohne Liste und `unused_files()` entfernt, alle Policies auf `storage.objects` entfernt |
 | `20261117120000_release_hold_guard` | Freigabesperre abgesichert: Admins dürfen über die API keine Zeilen mit `replaces_id` oder `release_at` anlegen und Buchstaben nur mit einem Einzähler desselben Songs (`count_in_matches_playback`). `apply_song_changes` sperrt den Song, übernimmt nur fällige Zeilen und ersetzt nur sichtbare Zeilen desselben Songs, sonst `replaces_other_song` |
 | `20261118120000_release_hold_content` | Keine direkten Admin-Inserts mehr: alle INSERT-Policies auf Songs und Inhalte entfernt, `import_song` läuft als Besitzer und prüft selbst auf Admin, `count_in_matches_playback` entfernt. `update_song` schiebt bei einem wartenden Song die Freigabe auf frühestens 24 Stunden nach der Änderung. `file_is_referenced(bucket_name, file_name)` für den Storage-Worker |
+| `20261123120000_backend_hardening` | Pfade nur noch als `<uuid>.mp3` bzw. `<uuid>.pdf`, ungenutzte Hilfsfunktionen (`file_is_approved`, `song_is_pending`, `playback_is_pending`) entfernt, `file_is_unused`, `is_clean_name` und `release_time` nicht mehr für `authenticated` aufrufbar, keine Schreibrechte mehr für `anon`/`authenticated` auf allen Tabellen außer `profiles` und `user_instrument` (dort nur noch, was die Policies erlauben), `file_is_referenced` wirft bei unbekanntem Bucket `unknown_bucket` |
 
 ### Datenmodell
 
@@ -146,7 +147,7 @@ Alle IDs außer bei Accounts sind `bigint` (Identity). Jede Tabelle mit `updated
 | `song_id` | → `song` | |
 | `type` | text | Anzeigename der Variante, Standard `Normal`, saubere Schreibweise, einmalig pro Song |
 | `duration_ms` | integer | > 0 |
-| `path` | text | Dateiname im Bucket `audio`, einmalig. `null` nur bei einer wartenden Änderung, die die MP3 behält |
+| `path` | text | Dateiname im Bucket `audio` (`<uuid>.mp3`), einmalig. `null` nur bei einer wartenden Änderung, die die MP3 behält |
 | `instrument_mode` | text | `all`, `only` oder `except` (siehe `display_playback`) |
 | `sha256`, `replaces_id`, `release_at` | | siehe [Änderungen](#änderungen) |
 | `updated_at` | timestamptz | |
@@ -158,7 +159,7 @@ Alle IDs außer bei Accounts sind `bigint` (Identity). Jede Tabelle mit `updated
 | `id` | bigint | |
 | `song_id` | → `song` | wird mit dem Song gelöscht |
 | `name` | text | z. B. `4-4`, saubere Schreibweise, einmalig pro Song |
-| `path` | text | Dateiname im Bucket `audio`, einmalig |
+| `path` | text | Dateiname im Bucket `audio` (`<uuid>.mp3`), einmalig |
 | `duration_ms` | integer | > 0 |
 | `sha256`, `replaces_id`, `release_at` | | siehe [Änderungen](#änderungen) |
 | `updated_at` | timestamptz | |
@@ -191,7 +192,7 @@ Schlüssel: (`instrument_id`, `playback_id`).
 | `song_id` | → `song` | |
 | `part_id` | → `part` | |
 | `level_id` | → `level` | |
-| `path` | text | Dateiname im Bucket `sheet_music`, einmalig |
+| `path` | text | Dateiname im Bucket `sheet_music` (`<uuid>.pdf`), einmalig |
 | `sha256`, `replaces_id`, `release_at` | | siehe [Änderungen](#änderungen) |
 | `updated_at` | timestamptz | |
 
@@ -293,10 +294,10 @@ RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nichts.
 | `notification` | nichts | lesen |
 | Dateien in R2 (über den Storage-Worker) | jede Datei lesen | lesen, hochladen, auflisten, unbenutzte Dateien löschen |
 
-- Ändern oder Löschen von Inhalten darf niemand direkt über die API. Admins ändern Songs nur über `update_song()`, die selbst prüft, was erlaubt ist. Alles andere macht Phil im Dashboard oder SQL-Editor, Dateien in R2 nur über den Storage-Worker.
+- Ändern oder Löschen von Inhalten darf niemand direkt über die API. `anon` und `authenticated` haben auf allen Tabellen außer `profiles` und `user_instrument` nur Leserechte. Schreiben dürfen sie nur, was die Policies erlauben: das eigene Profil ändern (`profiles`), eigene Instrumente hinzufügen und entfernen (`user_instrument`). Supabase gibt neuen Tabellen in `public` automatisch alle Rechte für `anon` und `authenticated`, jede neue Tabelle braucht deshalb dasselbe `revoke` wie in `20261123120000_backend_hardening`. Admins ändern Songs nur über `update_song()`, die selbst prüft, was erlaubt ist. Alles andere macht Phil im Dashboard oder SQL-Editor, Dateien in R2 nur über den Storage-Worker.
 - **Unbenutzte Dateien** (`private.file_is_unused()`): keine Zeile zeigt auf sie (auch keine wartende), der Name hat die Form `<uuid>.mp3` / `<uuid>.pdf`, und sie ist älter als eine Stunde. Nur solche Dateien dürfen Admins löschen. So erwischt das Aufräumen nie eine Datei, die gerade erst hochgeladen wird.
 - Kategorien, Level, Instrumente und Stimmen pflegt nur Phil.
-- Hilfsfunktionen liegen im Schema `private` und sind nicht über die API aufrufbar: `is_admin()`, `is_clean_name()`, `song_is_pending()`, `song_is_approved()`, `playback_is_pending()`, `playback_is_approved()`, `file_is_approved()`, `file_is_unused()`, `release_time()`, `send_ntfy()`, `apply_song_changes()`, `apply_due_song_changes()`, `file_rows()` (alle Datei-Zeilen mit Bucket, für die Prüfungen der Entwicklerseite).
+- Hilfsfunktionen liegen im Schema `private` und sind nicht über die API aufrufbar: `is_admin()`, `is_clean_name()`, `song_is_approved()`, `playback_is_approved()`, `file_is_unused()`, `release_time()`, `send_ntfy()`, `apply_song_changes()`, `apply_due_song_changes()`, `file_rows()` (alle Datei-Zeilen mit Bucket, für die Prüfungen der Entwicklerseite).
 
 ### Freigabe und Benachrichtigung
 
@@ -307,15 +308,30 @@ RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nichts.
 
 **Früher freigeben** (im SQL-Editor):
 
+Vor dem Prüfen die Zeit notieren (`select now();`) und unten als `geprüft um` einsetzen. Gab es ab einer Minute vor dieser Zeit irgendeine Nachricht in `notification`, bricht der Block ab und gibt nichts frei. Die Minute Puffer fängt Änderungen ab, die beim Notieren schon liefen, denn `sent_at` ist der Start ihrer Transaktion. Dann die neuen Nachrichten ansehen und neu prüfen. So werden nie Inhalte (Noten, Playbacks, Einzähler) freigegeben, die sich nach dem Prüfen noch geändert haben. Ändern sich nur Verlag oder Link, gilt das sofort und ohne Nachricht.
+
 ```sql
--- neuer Song
-update song set release_at = now() where id = …;
--- wartende Änderung an einem Song (Song-ID fünfmal einsetzen, alles in einem Lauf)
-select 1 from song where id = … for update;
-update count_in set release_at = now() where song_id = … and release_at is not null;
-update playback set release_at = now() where song_id = … and release_at is not null;
-update sheet_music set release_at = now() where song_id = … and release_at is not null;
-select private.apply_song_changes(…);
+-- neuer Song (Song-ID zweimal einsetzen)
+do $$
+begin
+    perform 1 from song where id = … for update;
+    if exists (select 1 from notification where sent_at > 'geprüft um'::timestamptz - interval '1 minute') then
+        raise exception 'Seit dem Prüfen gibt es neue Nachrichten';
+    end if;
+    update song set release_at = now() where id = …;
+end $$;
+-- wartende Änderung an einem Song (Song-ID fünfmal einsetzen)
+do $$
+begin
+    perform 1 from song where id = … for update;
+    if exists (select 1 from notification where sent_at > 'geprüft um'::timestamptz - interval '1 minute') then
+        raise exception 'Seit dem Prüfen gibt es neue Nachrichten';
+    end if;
+    update count_in set release_at = now() where song_id = … and release_at is not null;
+    update playback set release_at = now() where song_id = … and release_at is not null;
+    update sheet_music set release_at = now() where song_id = … and release_at is not null;
+    perform private.apply_song_changes(…);
+end $$;
 ```
 
 ### `import_song`
@@ -332,7 +348,7 @@ select private.apply_song_changes(…);
   - `forbidden`: Der Aufrufer ist kein Admin.
 - Speichert die Prüfsumme jeder Datei (`sha256`), die Container 2 selbst rechnet.
 
-> **Nicht im SQL-Editor ausprobieren.** Dort läuft sie als `postgres`: Sie legt einen echten Song an und löst die ntfy-Nachricht aus.
+> Im SQL-Editor wirft sie `forbidden`, weil dort kein Admin angemeldet ist.
 
 ### `update_song`
 
@@ -350,7 +366,7 @@ select private.apply_song_changes(…);
 
 **`unused_files(files)`**: Aus einer Dateiliste von R2 (`[{"bucket", "name", "uploaded_at"}]`, wie sie `GET /list/<bucket>` des Storage-Workers liefert) die Dateien (`bucket`, `name`), die als unbenutzt gelöscht werden dürfen (siehe [Rechte](#rechte-rls)). Für Nicht-Admins leer.
 
-**`file_is_referenced(bucket_name, file_name)`**: `true`, wenn irgendeine Zeile (sichtbar oder wartend) auf die Datei zeigt (`audio`: `playback` und `count_in`, `sheet_music`: `sheet_music`). Der Storage-Worker fragt das vor und nach dem Speichern jeder Datei, damit niemand eine Datei erst nach der Freigabe hochladen kann. Nur für Admins (sonst `forbidden`).
+**`file_is_referenced(bucket_name, file_name)`**: `true`, wenn irgendeine Zeile (sichtbar oder wartend) auf die Datei zeigt (`audio`: `playback` und `count_in`, `sheet_music`: `sheet_music`). Der Storage-Worker fragt das vor und nach dem Speichern jeder Datei, damit niemand eine Datei erst nach der Freigabe hochladen kann. Nur für Admins (sonst `forbidden`), bei einem anderen Bucket `unknown_bucket`.
 
 ### Funktionen der Entwicklerseite
 
@@ -391,15 +407,15 @@ Der Bucket-Name in der Adresse ist der von Supabase (`audio`, `sheet_music`), da
 |---|---|
 | `GET` / `HEAD /<bucket>/<pfad>` | Liefert die Datei, mit `Range` (Teilabrufe fürs Streamen, Antwort `206`) und `If-None-Match` (`304`). Erlaubt mit gültigem Supabase-Login im Header `Authorization: Bearer <token>` oder mit gültiger Signatur (`?expires=…&signature=…`) |
 | `POST /sign` | Body `{"bucket": "audio", "paths": ["…"], "expiresIn": 43200}`. Nur mit gültigem Login. Gibt `{"urls": [{"path", "url", "expiresAt"}]}` zurück. Höchstens 100 Pfade mit je höchstens 512 Zeichen, höchstens 12 Stunden gültig. Ein Body über 64 KB wird nicht vollständig gelesen (`413`) |
-| `PUT /<bucket>/<name>` | Nur für Admins. Lädt eine Datei hoch, Name `<uuid>.mp3` in `audio` bzw. `<uuid>.pdf` in `sheet_music`, sonst `400` (noch vor der Login-Prüfung). Den Content-Type setzt der Worker. Antwortet `201` mit `{"name", "bytes"}`, `409`, wenn die Datei schon existiert (nie überschreiben, auch nicht bei gleichzeitigen Uploads, weil R2 nur schreibt, wenn der Name noch frei ist) oder schon eine Zeile auf den Namen zeigt (`file_is_referenced`, so lassen sich Dateien nicht nach der Freigabe nachreichen). Die Prüfung läuft vor und nach dem Speichern: zeigt danach eine Zeile auf den Namen, löscht der Worker die Datei wieder (`409`). `502`, wenn die Datenbank nicht antwortet (nach dem Speichern wird die Datei dann ebenfalls gelöscht), `411` ohne `Content-Length` oder bei leerer Datei. Pflicht ist der Header `X-Content-SHA256` mit der SHA-256 der Datei (64 Hex-Zeichen, sonst `400`). R2 prüft sie beim Speichern und lehnt eine abweichende Datei ab (`502`). Höchstens 100 MB pro Datei (Grenze von Cloudflare, darüber `413`, bevor der Worker läuft) |
-| `POST /delete` | Nur für Admins. Body `{"bucket": "audio", "names": ["…"]}`, höchstens 100 Namen. Löscht nur, was `unused_files(files)` mit der Upload-Zeit aus R2 als unbenutzt meldet. Gibt `{"deleted": ["…"]}` zurück |
+| `PUT /<bucket>/<name>` | Nur für Admins. Lädt eine Datei hoch, Name `<uuid>.mp3` in `audio` bzw. `<uuid>.pdf` in `sheet_music`, sonst `400` (noch vor der Login-Prüfung). Den Content-Type setzt der Worker. Antwortet `201` mit `{"name", "bytes"}`, `409`, wenn die Datei schon existiert (nie überschreiben, auch nicht bei gleichzeitigen Uploads, weil R2 nur schreibt, wenn der Name noch frei ist) oder schon eine Zeile auf den Namen zeigt (`file_is_referenced`, so lassen sich Dateien nicht nach der Freigabe nachreichen). Die Prüfung läuft vor und nach dem Speichern: zeigt danach eine Zeile auf den Namen, löscht der Worker die Datei wieder (`409`). Speichern und Prüfung danach laufen zusammen über `waitUntil` und werden deshalb auch zu Ende geführt, wenn der Client die Verbindung trennt, sobald die Datei vollständig angekommen ist. `502`, wenn die Datenbank nicht antwortet (nach dem Speichern wird die Datei dann ebenfalls gelöscht), `411` ohne `Content-Length` oder bei leerer Datei. Pflicht ist der Header `X-Content-SHA256` mit der SHA-256 der Datei (64 Hex-Zeichen, sonst `400`). R2 prüft sie beim Speichern und lehnt eine abweichende Datei ab (`502`). Höchstens 100 MB pro Datei (Grenze von Cloudflare, darüber `413`, bevor der Worker läuft) |
+| `POST /delete` | Nur für Admins. Body `{"bucket": "audio", "names": ["…"]}`, höchstens 64 KB (sonst `413`), höchstens 100 Namen mit je höchstens 512 Zeichen. Löscht nur, was `unused_files(files)` mit der Upload-Zeit aus R2 als unbenutzt meldet. Gibt `{"deleted": ["…"]}` zurück |
 | `GET /list/<bucket>` | Nur für Admins. Gibt `{"files": [{"bucket", "name", "bytes", "uploaded_at"}]}` mit allen Dateien des Buckets zurück, im Format, das `unused_files(files)` erwartet |
 | `GET` / `HEAD /health` | Antwortet `200` mit `{"ok": true}`, ohne Login und ohne Zugriff auf R2. Die App prüft damit, ob der Worker erreichbar ist (jede Antwort unter `500` zählt als erreichbar, deshalb geht auch ein älterer Worker ohne `/health`, der `404` liefert) |
 | `GET /health/storage` | Fragt R2 nach einer festen Datei, die es nicht gibt (`head` auf `health-check` in `audio`), und antwortet `200` mit `{"ok": true}`, sobald R2 geantwortet hat, sonst `502`. Ohne Login, gibt nichts über die Dateien preis. Die Entwicklerseite misst damit jede Minute, wie schnell der Speicher antwortet |
 
 Die drei Admin-Endpunkte antworten `401` ohne gültigen Login, `403` ohne Admin-Recht und `502`, wenn Supabase (Login-Schlüssel oder Datenbank) oder R2 nicht erreichbar ist.
 
-- **Login-Prüfung:** Das Token wird mit dem öffentlichen ECC-Schlüssel des Supabase-Projekts geprüft (`<SUPABASE_URL>/auth/v1/.well-known/jwks.json`, Paket `jose`), dazu Aussteller und Zielgruppe `authenticated`. Der Worker kennt kein Supabase-Geheimnis.
+- **Login-Prüfung:** Das Token wird mit dem öffentlichen ECC-Schlüssel des Supabase-Projekts geprüft (`<SUPABASE_URL>/auth/v1/.well-known/jwks.json`, Paket `jose`), dazu Aussteller und Zielgruppe `authenticated`. Tokens ohne `role: authenticated` oder mit `is_anonymous: true` lehnt er ab. Der Worker kennt kein Supabase-Geheimnis.
 - **Signatur:** HMAC-SHA256 über `<bucket>/<pfad>` und Ablaufzeit, mit dem Worker-Geheimnis `SIGNING_SECRET`.
 - **Rechte:** Jeder Angemeldete darf jede Datei lesen. Die Regel aus Supabase (nur freigegebene Songs, Admins alles) gilt im Worker noch nicht. Hochladen, Löschen und die Liste prüft der Worker über `rpc/is_admin` mit dem Token des Nutzers, beim Hochladen zusätzlich über `rpc/file_is_referenced`, dass noch keine Zeile auf den Namen zeigt. Signierte Adressen reichen dafür nicht.
 - **Logs:** Die Worker-Logs sind aus (`observability.enabled = false`), damit keine signierten Adressen gespeichert werden.
@@ -409,7 +425,7 @@ Die drei Admin-Endpunkte antworten `401` ohne gültigen Login, `403` ohne Admin-
 Im Ordner `storage-worker/`:
 
 ```bash
-npm install
+npm ci
 npx wrangler login
 npx wrangler secret put SIGNING_SECRET   # z. B. Ausgabe von: openssl rand -hex 32
 npx wrangler deploy
