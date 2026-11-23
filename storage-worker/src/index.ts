@@ -1,4 +1,4 @@
-import { createLocalJWKSet, jwtVerify, type JSONWebKeySet } from "jose";
+import { createLocalJWKSet, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
 
 interface Env {
   AUDIO: R2Bucket;
@@ -10,7 +10,7 @@ interface Env {
 
 const maximumValiditySeconds = 12 * 60 * 60;
 const maximumPathsPerRequest = 100;
-const maximumSignBodyBytes = 64 * 1024;
+const maximumJsonBodyBytes = 64 * 1024;
 const maximumPathLength = 512;
 const listPageSize = 1000;
 const signaturePattern = /^[0-9a-f]{64}$/;
@@ -89,8 +89,9 @@ async function verifyToken(token: string, env: Env): Promise<void> {
     issuer: `${supabaseBase(env)}/auth/v1`,
     audience: "authenticated",
   };
+  let payload: JWTPayload;
   try {
-    await jwtVerify(token, await publicKeySet(env), options);
+    ({ payload } = await jwtVerify(token, await publicKeySet(env), options));
   } catch (error) {
     if (
       typeof error === "object" &&
@@ -98,10 +99,13 @@ async function verifyToken(token: string, env: Env): Promise<void> {
       "code" in error &&
       error.code === "ERR_JWKS_NO_MATCHING_KEY"
     ) {
-      await jwtVerify(token, await publicKeySet(env, true), options);
-      return;
+      ({ payload } = await jwtVerify(token, await publicKeySet(env, true), options));
+    } else {
+      throw error;
     }
-    throw error;
+  }
+  if (payload.role !== "authenticated" || payload.is_anonymous === true) {
+    throw new Error("Kein angemeldeter Nutzer");
   }
 }
 
@@ -380,7 +384,7 @@ async function signPaths(request: Request, env: Env): Promise<Response> {
   if (rejection !== null) return loginError();
   let text: string | null;
   try {
-    text = await limitedBody(request, maximumSignBodyBytes);
+    text = await limitedBody(request, maximumJsonBodyBytes);
   } catch {
     return errorResponse(400, "Anfrage abgebrochen");
   }
@@ -440,6 +444,7 @@ function jsonResponse(body: unknown, status = 200): Response {
 async function storeFile(
   request: Request,
   env: Env,
+  context: ExecutionContext,
   bucketName: string,
   path: string,
 ): Promise<Response> {
@@ -460,12 +465,30 @@ async function storeFile(
   const referencedBefore = await fileReferenced(env, token, bucketName, path);
   if (referencedBefore instanceof Response) return referencedBefore;
   if (referencedBefore) return errorResponse(409, "Datei gehört schon zu einem Song");
-  let object: R2Object | null;
   try {
     if ((await bucket.head(path)) !== null) {
       return errorResponse(409, "Datei existiert schon");
     }
-    object = await bucket.put(path, request.body, {
+  } catch {
+    return storageError();
+  }
+  const upload = putAndVerify(env, token, bucket, bucketName, path, request.body, sha256);
+  context.waitUntil(upload);
+  return upload;
+}
+
+async function putAndVerify(
+  env: Env,
+  token: string,
+  bucket: R2Bucket,
+  bucketName: string,
+  path: string,
+  body: ReadableStream,
+  sha256: string,
+): Promise<Response> {
+  let object: R2Object | null;
+  try {
+    object = await bucket.put(path, body, {
       onlyIf: { etagDoesNotMatch: "*" },
       httpMetadata: { contentType: uploadTypes[bucketName].contentType },
       sha256,
@@ -474,17 +497,28 @@ async function storeFile(
     return storageError();
   }
   if (object === null) return errorResponse(409, "Datei existiert schon");
-  const referencedAfter = await fileReferenced(env, token, bucketName, path);
-  if (referencedAfter !== false) {
-    try {
-      await bucket.delete(path);
-    } catch {
-      return storageError();
-    }
-    if (referencedAfter instanceof Response) return referencedAfter;
-    return errorResponse(409, "Datei gehört schon zu einem Song");
+  return (
+    (await removeIfReferenced(env, token, bucket, bucketName, path)) ??
+    jsonResponse({ name: object.key, bytes: object.size }, 201)
+  );
+}
+
+async function removeIfReferenced(
+  env: Env,
+  token: string,
+  bucket: R2Bucket,
+  bucketName: string,
+  path: string,
+): Promise<Response | null> {
+  const referenced = await fileReferenced(env, token, bucketName, path);
+  if (referenced === false) return null;
+  try {
+    await bucket.delete(path);
+  } catch {
+    return storageError();
   }
-  return jsonResponse({ name: object.key, bytes: object.size }, 201);
+  if (referenced instanceof Response) return referenced;
+  return errorResponse(409, "Datei gehört schon zu einem Song");
 }
 
 async function fileReferenced(
@@ -509,9 +543,16 @@ async function fileReferenced(
 async function deleteUnusedFiles(request: Request, env: Env): Promise<Response> {
   const token = await adminToken(request, env);
   if (token instanceof Response) return token;
+  let text: string | null;
+  try {
+    text = await limitedBody(request, maximumJsonBodyBytes);
+  } catch {
+    return errorResponse(400, "Anfrage abgebrochen");
+  }
+  if (text === null) return errorResponse(413, "Anfrage zu groß");
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(text);
   } catch {
     return errorResponse(400, "Ungültiges JSON");
   }
@@ -526,7 +567,9 @@ async function deleteUnusedFiles(request: Request, env: Env): Promise<Response> 
     !Array.isArray(names) ||
     names.length === 0 ||
     names.length > maximumPathsPerRequest ||
-    !names.every((name) => typeof name === "string" && pathAllowed(name))
+    !names.every(
+      (name) => typeof name === "string" && name.length <= maximumPathLength && pathAllowed(name),
+    )
   ) {
     return errorResponse(400, "Ungültige Namen");
   }
@@ -595,7 +638,7 @@ async function listFiles(request: Request, env: Env, bucketName: string): Promis
 }
 
 export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+  async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
     if (url.pathname === "/health") {
       if (request.method !== "GET" && request.method !== "HEAD") {
@@ -641,7 +684,7 @@ export default {
     } catch {
       return errorResponse(400, "Ungültiger Pfad");
     }
-    if (request.method === "PUT") return storeFile(request, env, bucketName, path);
+    if (request.method === "PUT") return storeFile(request, env, context, bucketName, path);
     return serveFile(request, env, bucketName, path);
   },
 } satisfies ExportedHandler<Env>;
