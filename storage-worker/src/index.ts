@@ -28,11 +28,16 @@ const uploadTypes: Record<string, { pattern: RegExp; contentType: string }> = {
   },
 };
 const keySetLifetimeMilliseconds = 10 * 60 * 1000;
+const keySetReloadCooldownMilliseconds = 30 * 1000;
+const fetchTimeoutMilliseconds = 10 * 1000;
+const storageHealthLifetimeMilliseconds = 30 * 1000;
+const signatureClockSkewSeconds = 60;
 const userAgent = "zamaric-storage-worker/1.0";
 
 let keySet: ReturnType<typeof createLocalJWKSet> | undefined;
 let keySetUrl: string | undefined;
 let keySetLoadedAt = 0;
+let storageHealthCheckedAt = 0;
 let signingKey: CryptoKey | undefined;
 let signingKeySecret: string | undefined;
 
@@ -62,23 +67,26 @@ async function publicKeySet(
   reload = false,
 ): Promise<ReturnType<typeof createLocalJWKSet>> {
   const url = `${supabaseBase(env)}/auth/v1/.well-known/jwks.json`;
-  const fresh =
-    keySet !== undefined &&
-    keySetUrl === url &&
-    Date.now() - keySetLoadedAt < keySetLifetimeMilliseconds;
-  if (fresh && !reload) return keySet!;
-  let response: Response;
+  const age = Date.now() - keySetLoadedAt;
+  const current = keySet !== undefined && keySetUrl === url;
+  if (current && age < (reload ? keySetReloadCooldownMilliseconds : keySetLifetimeMilliseconds)) {
+    return keySet!;
+  }
+  let loadedKeySet: ReturnType<typeof createLocalJWKSet>;
   try {
-    response = await fetch(url, {
+    const response = await fetch(url, {
       headers: { "User-Agent": userAgent, Accept: "application/json" },
+      signal: AbortSignal.timeout(fetchTimeoutMilliseconds),
     });
-  } catch {
+    if (response.status !== 200) {
+      throw new KeySetUnavailable(`jwks_status_${response.status}`);
+    }
+    loadedKeySet = createLocalJWKSet((await response.json()) as JSONWebKeySet);
+  } catch (error) {
+    if (error instanceof KeySetUnavailable) throw error;
     throw new KeySetUnavailable("jwks_unreachable");
   }
-  if (response.status !== 200) {
-    throw new KeySetUnavailable(`jwks_status_${response.status}`);
-  }
-  keySet = createLocalJWKSet((await response.json()) as JSONWebKeySet);
+  keySet = loadedKeySet;
   keySetUrl = url;
   keySetLoadedAt = Date.now();
   return keySet;
@@ -161,7 +169,14 @@ async function signatureValid(
   signatureText: string,
 ): Promise<boolean> {
   const expires = Number(expiresText);
-  if (!Number.isInteger(expires) || expires < Date.now() / 1000) return false;
+  const now = Date.now() / 1000;
+  if (
+    !Number.isInteger(expires) ||
+    expires < now ||
+    expires > now + maximumValiditySeconds + signatureClockSkewSeconds
+  ) {
+    return false;
+  }
   if (!signaturePattern.test(signatureText)) return false;
   const key = await hmacKey(env);
   return crypto.subtle.verify(
@@ -211,9 +226,8 @@ async function databaseCall(
   functionName: string,
   parameters: Record<string, unknown>,
 ): Promise<unknown> {
-  let response: Response;
   try {
-    response = await fetch(`${supabaseBase(env)}/rest/v1/rpc/${functionName}`, {
+    const response = await fetch(`${supabaseBase(env)}/rest/v1/rpc/${functionName}`, {
       method: "POST",
       headers: {
         apikey: env.SUPABASE_PUBLISHABLE_KEY,
@@ -223,12 +237,13 @@ async function databaseCall(
         "User-Agent": userAgent,
       },
       body: JSON.stringify(parameters),
+      signal: AbortSignal.timeout(fetchTimeoutMilliseconds),
     });
+    if (response.status !== 200) throw new DatabaseUnavailable();
+    return await response.json();
   } catch {
     throw new DatabaseUnavailable();
   }
-  if (response.status !== 200) throw new DatabaseUnavailable();
-  return response.json();
 }
 
 function databaseError(): Response {
@@ -264,6 +279,7 @@ function pathAllowed(path: string): boolean {
   return (
     path.length > 0 &&
     !path.startsWith("/") &&
+    !/\p{Cs}/u.test(path) &&
     !path.split("/").some((segment) => segment === "" || segment === "." || segment === "..")
   );
 }
@@ -291,7 +307,22 @@ function objectHeaders(object: R2Object): Headers {
   headers.set("ETag", object.httpEtag);
   headers.set("Accept-Ranges", "bytes");
   headers.set("Cache-Control", "private, max-age=3600");
+  headers.set("X-Content-Type-Options", "nosniff");
   return headers;
+}
+
+function strongPreconditionFailed(request: Request, object: R2Object): boolean {
+  const ifMatch = request.headers.get("If-Match");
+  if (ifMatch !== null) {
+    return (
+      ifMatch.trim() !== "*" &&
+      !ifMatch.split(",").some((tag) => tag.trim() === object.httpEtag)
+    );
+  }
+  const ifUnmodifiedSince = request.headers.get("If-Unmodified-Since");
+  if (ifUnmodifiedSince === null) return false;
+  const since = Date.parse(ifUnmodifiedSince);
+  return !Number.isNaN(since) && Math.floor(object.uploaded.getTime() / 1000) * 1000 > since;
 }
 
 async function serveFile(
@@ -317,7 +348,12 @@ async function serveFile(
   }
 
   if (request.method === "HEAD") {
-    const head = await bucket.head(path);
+    let head: R2Object | null;
+    try {
+      head = await bucket.head(path);
+    } catch {
+      return storageError();
+    }
     if (head === null) return errorResponse(404, "Nicht gefunden");
     const headers = objectHeaders(head);
     headers.set("Content-Length", String(head.size));
@@ -331,7 +367,13 @@ async function serveFile(
       onlyIf: request.headers,
     });
   } catch {
-    const head = await bucket.head(path);
+    if (!request.headers.has("Range")) return storageError();
+    let head: R2Object | null;
+    try {
+      head = await bucket.head(path);
+    } catch {
+      return storageError();
+    }
     if (head === null) return errorResponse(404, "Nicht gefunden");
     return new Response(null, {
       status: 416,
@@ -341,6 +383,10 @@ async function serveFile(
   if (object === null) return errorResponse(404, "Nicht gefunden");
   const headers = objectHeaders(object);
   if (!("body" in object)) {
+    if (strongPreconditionFailed(request, object)) {
+      headers.set("Cache-Control", "no-store");
+      return new Response(null, { status: 412, headers });
+    }
     return new Response(null, { status: 304, headers });
   }
   const range = object.range;
@@ -515,7 +561,11 @@ async function removeIfReferenced(
   try {
     await bucket.delete(path);
   } catch {
-    return storageError();
+    try {
+      await bucket.delete(path);
+    } catch {
+      return storageError();
+    }
   }
   if (referenced instanceof Response) return referenced;
   return errorResponse(409, "Datei gehört schon zu einem Song");
@@ -653,10 +703,13 @@ export default {
     }
     if (url.pathname === "/health/storage") {
       if (request.method !== "GET") return errorResponse(405, "Nur GET");
-      try {
-        await env.AUDIO.head(storageHealthKey);
-      } catch {
-        return storageError();
+      if (Date.now() - storageHealthCheckedAt >= storageHealthLifetimeMilliseconds) {
+        try {
+          await env.AUDIO.head(storageHealthKey);
+        } catch {
+          return storageError();
+        }
+        storageHealthCheckedAt = Date.now();
       }
       return jsonResponse({ ok: true });
     }
