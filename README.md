@@ -383,7 +383,7 @@ Aus `20261106120000_dev_site`, die Prüfungen auf Dateien in der Fassung aus `20
 | `largest_files(files, max_rows = 20)` | größte Dateien in R2 mit Tabelle und Song der Zeile, die auf sie zeigt (null = unbenutzt). Höchstens 200 |
 | `pending_releases()` | wartende neue Songs und Songs mit wartenden Änderungen, mit Zahl der Einzähler, Playbacks und Noten (bei neuen Songs alle, sonst nur die wartenden) |
 | `cron_runs(max_rows = 50)` | letzte Läufe aller Cron-Jobs aus `cron.job_run_details`. Höchstens 500 |
-| `content_snapshot()` | ein JSON aus einem Stand: Kategorien, Level, Instrumente, Stimmen, `instrument_parts` und alle Songs mit Einzählern, Playbacks (mit `instrument_ids` und Buchstaben) und Noten, jeweils mit `release_at` und `replaces_id`, ohne Pfade und Prüfsummen. Für die Inhaltsprüfung der Entwicklerseite (`20261123140000_content_checks`) |
+| `content_snapshot()` | ein JSON aus einem Stand: Kategorien, Level, Instrumente, Stimmen, `instrument_parts` und alle Songs mit Einzählern, Playbacks (mit `instrument_ids` und Buchstaben) und Noten, jeweils mit `release_at` und `replaces_id`, ohne Pfade und Prüfsummen. Für die Inhaltsprüfung der Entwicklerseite (`20261123140000_content_checks`): Container 2 reicht das JSON über `GET /api/content` unverändert durch, ausgewertet wird im Browser (`content_checks.js`) |
 
 ---
 
