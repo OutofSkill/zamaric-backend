@@ -200,6 +200,7 @@ async function loginRejection(request: Request, env: Env): Promise<string | null
     await verifyToken(token, env);
     return null;
   } catch (error) {
+    if (error instanceof KeySetUnavailable) return keySetUnavailableRejection;
     const code =
       typeof error === "object" && error !== null && "code" in error
         ? String(error.code)
@@ -214,8 +215,16 @@ async function loginRejection(request: Request, env: Env): Promise<string | null
   }
 }
 
+const keySetUnavailableRejection = "key_set_unavailable";
+
 function loginError(): Response {
   return errorResponse(401, "Nicht angemeldet");
+}
+
+function rejectionError(rejection: string): Response {
+  return rejection === keySetUnavailableRejection
+    ? errorResponse(502, "Supabase nicht erreichbar")
+    : loginError();
 }
 
 class DatabaseUnavailable extends Error {}
@@ -344,7 +353,7 @@ async function serveFile(
     }
   } else {
     const rejection = await loginRejection(request, env);
-    if (rejection !== null) return loginError();
+    if (rejection !== null) return rejectionError(rejection);
   }
 
   if (request.method === "HEAD") {
@@ -427,7 +436,7 @@ async function limitedBody(request: Request, limit: number): Promise<string | nu
 
 async function signPaths(request: Request, env: Env): Promise<Response> {
   const rejection = await loginRejection(request, env);
-  if (rejection !== null) return loginError();
+  if (rejection !== null) return rejectionError(rejection);
   let text: string | null;
   try {
     text = await limitedBody(request, maximumJsonBodyBytes);
