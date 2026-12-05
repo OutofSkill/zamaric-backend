@@ -1,23 +1,25 @@
+// Pakete
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
 
+// Konfiguration
 interface Env {
-  AUDIO: R2Bucket;
-  SHEET_MUSIC: R2Bucket;
-  SUPABASE_URL: string;
-  SUPABASE_PUBLISHABLE_KEY: string;
-  SIGNING_SECRET: string;
+  AUDIO: R2Bucket; // R2-Bucket für Playbacks und Einzähler
+  SHEET_MUSIC: R2Bucket; // R2-Bucket für Noten
+  SUPABASE_URL: string; // Basis-URL von Supabase
+  SUPABASE_PUBLISHABLE_KEY: string; // Publishable Key für Anfragen an Supabase
+  SIGNING_SECRET: string; // Secret für die HMAC-Signaturen
 }
 
-const maximumValiditySeconds = 12 * 60 * 60;
-const maximumPathsPerRequest = 100;
-const maximumJsonBodyBytes = 64 * 1024;
-const maximumPathLength = 512;
-const listPageSize = 1000;
-const signaturePattern = /^[0-9a-f]{64}$/;
-const sha256Pattern = /^[0-9a-f]{64}$/;
-const sha256Header = "X-Content-SHA256";
-const storageHealthKey = "health-check";
-const uploadTypes: Record<string, { pattern: RegExp; contentType: string }> = {
+const maximumSignatureValiditySeconds = 12 * 60 * 60; // Längste Gültigkeit einer Signatur
+const maximumPathsPerRequest = 100; // Höchstzahl an Pfaden pro Anfrage
+const maximumJsonBodyBytes = 64 * 1024; // Größte erlaubte JSON-Anfrage in Bytes
+const maximumPathLength = 512; // Längster erlaubter Pfad in Zeichen
+const listPageSize = 1000; // Seitengröße beim Auflisten eines Buckets
+const signaturePattern = /^[0-9a-f]{64}$/; // Format einer Signatur aus 64 Hex-Zeichen
+const sha256Pattern = /^[0-9a-f]{64}$/; // Format einer SHA-256-Prüfsumme
+const sha256Header = "X-Content-SHA256"; // Header mit der Prüfsumme beim Hochladen
+const storageHealthPath = "health-check"; // Pfad für den Health-Check des Speichers
+const uploadTypes: Record<string, { pattern: RegExp; contentType: string }> = { // Dateinamensmuster und Content-Type je Bucket
   audio: {
     pattern: /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.mp3$/,
     contentType: "audio/mpeg",
@@ -27,22 +29,93 @@ const uploadTypes: Record<string, { pattern: RegExp; contentType: string }> = {
     contentType: "application/pdf",
   },
 };
-const keySetLifetimeMilliseconds = 10 * 60 * 1000;
-const keySetReloadCooldownMilliseconds = 30 * 1000;
-const fetchTimeoutMilliseconds = 10 * 1000;
-const storageHealthLifetimeMilliseconds = 30 * 1000;
-const signatureClockSkewSeconds = 60;
-const userAgent = "zamaric-storage-worker/1.0";
+const keySetLifetimeMilliseconds = 10 * 60 * 1000; // Cache-Dauer des Schlüsselsatzes
+const keySetReloadCooldownMilliseconds = 30 * 1000; // Mindestabstand zwischen zwei Neuladungen
+const fetchTimeoutMilliseconds = 10 * 1000; // Timeout für Anfragen an Supabase
+const storageHealthLifetimeMilliseconds = 30 * 1000; // Cache-Dauer eines erfolgreichen Speicher-Checks
+const signatureClockSkewSeconds = 60; // Toleranz für abweichende Uhren
+const userAgent = "zamaric-storage-worker/1.0"; // User-Agent für Anfragen an Supabase
+const keySetUnavailableRejection = "key_set_unavailable"; // Ablehnungsgrund bei nicht ladbarem Schlüsselsatz
 
-let keySet: ReturnType<typeof createLocalJWKSet> | undefined;
-let keySetUrl: string | undefined;
-let keySetLoadedAt = 0;
-let storageHealthCheckedAt = 0;
-let signingKey: CryptoKey | undefined;
-let signingKeySecret: string | undefined;
+// Zwischenspeicher
+let keySet: ReturnType<typeof createLocalJWKSet> | undefined; // Gecachter öffentlicher Schlüsselsatz von Supabase
+let keySetUrl: string | undefined; // URL, von der keySet geladen wurde
+let keySetLoadedAt = 0; // Ladezeitpunkt von keySet in Millisekunden
+let storageHealthCheckedAt = 0; // Zeitpunkt des letzten erfolgreichen Speicher-Checks
+let signingKey: CryptoKey | undefined; // Gecachter HMAC-Schlüssel für Signaturen
+let signingKeySecret: string | undefined; // Secret, aus dem signingKey erzeugt wurde
 
-function bucketFor(env: Env, name: string): R2Bucket | undefined {
-  switch (name) {
+// Routen
+export default {
+  async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
+    const url = new URL(request.url);
+    if (url.pathname === "/health") {
+      if (request.method !== "GET" && request.method !== "HEAD") {
+        return createErrorResponse(405, "Nur GET und HEAD");
+      }
+      return new Response(
+        request.method === "HEAD" ? null : JSON.stringify({ ok: true }),
+        {
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        },
+      );
+    }
+    if (url.pathname === "/health/storage") {
+      if (request.method !== "GET") return createErrorResponse(405, "Nur GET");
+      if (Date.now() - storageHealthCheckedAt >= storageHealthLifetimeMilliseconds) {
+        try {
+          await Promise.all([
+            env.AUDIO.head(storageHealthPath),
+            env.SHEET_MUSIC.head(storageHealthPath),
+          ]);
+        } catch {
+          return createStorageErrorResponse();
+        }
+        storageHealthCheckedAt = Date.now();
+      }
+      return createJsonResponse({ ok: true });
+    }
+    if (url.pathname === "/sign") {
+      if (request.method !== "POST") return createErrorResponse(405, "Nur POST");
+      return signPaths(request, env);
+    }
+    if (url.pathname === "/delete") {
+      if (request.method !== "POST") return createErrorResponse(405, "Nur POST");
+      return deleteUnusedFiles(request, env);
+    }
+    if (url.pathname.startsWith("/list/")) {
+      if (request.method !== "GET") return createErrorResponse(405, "Nur GET");
+      return listFiles(request, env, url.pathname.slice("/list/".length));
+    }
+    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "PUT") {
+      return createErrorResponse(405, "Nur GET, HEAD und PUT");
+    }
+    const separatorIndex = url.pathname.indexOf("/", 1);
+    if (separatorIndex < 0) return createErrorResponse(404, "Nicht gefunden");
+    const bucketName = url.pathname.slice(1, separatorIndex);
+    let path: string;
+    try {
+      path = decodeURIComponent(url.pathname.slice(separatorIndex + 1));
+    } catch {
+      return createErrorResponse(400, "Ungültiger Pfad");
+    }
+    if (request.method === "PUT") return uploadFile(request, env, context, bucketName, path);
+    return serveFile(request, env, bucketName, path);
+  },
+} satisfies ExportedHandler<Env>;
+
+// Fehlerklassen
+class KeySetUnavailable extends Error {
+  constructor(readonly code: string) { // Ablehnungscode wie jwks_unreachable
+    super(code);
+  }
+}
+
+class DatabaseUnavailable extends Error {}
+
+// Buckets und Supabase
+function findBucket(env: Env, bucketName: string): R2Bucket | undefined {
+  switch (bucketName) {
     case "audio":
       return env.AUDIO;
     case "sheet_music":
@@ -52,149 +125,14 @@ function bucketFor(env: Env, name: string): R2Bucket | undefined {
   }
 }
 
-function supabaseBase(env: Env): string {
+/** Gibt die Supabase-URL ohne Leerzeichen und abschließende Schrägstriche zurück */
+function getSupabaseBaseUrl(env: Env): string {
   return env.SUPABASE_URL.trim().replace(/\/+$/, "");
 }
 
-class KeySetUnavailable extends Error {
-  constructor(readonly code: string) {
-    super(code);
-  }
-}
-
-async function publicKeySet(
-  env: Env,
-  reload = false,
-): Promise<ReturnType<typeof createLocalJWKSet>> {
-  const url = `${supabaseBase(env)}/auth/v1/.well-known/jwks.json`;
-  const age = Date.now() - keySetLoadedAt;
-  const current = keySet !== undefined && keySetUrl === url;
-  if (current && age < (reload ? keySetReloadCooldownMilliseconds : keySetLifetimeMilliseconds)) {
-    return keySet!;
-  }
-  let loadedKeySet: ReturnType<typeof createLocalJWKSet>;
-  try {
-    const response = await fetch(url, {
-      headers: { "User-Agent": userAgent, Accept: "application/json" },
-      signal: AbortSignal.timeout(fetchTimeoutMilliseconds),
-    });
-    if (response.status !== 200) {
-      throw new KeySetUnavailable(`jwks_status_${response.status}`);
-    }
-    loadedKeySet = createLocalJWKSet((await response.json()) as JSONWebKeySet);
-  } catch (error) {
-    if (error instanceof KeySetUnavailable) throw error;
-    throw new KeySetUnavailable("jwks_unreachable");
-  }
-  keySet = loadedKeySet;
-  keySetUrl = url;
-  keySetLoadedAt = Date.now();
-  return keySet;
-}
-
-async function verifyToken(token: string, env: Env): Promise<void> {
-  const options = {
-    issuer: `${supabaseBase(env)}/auth/v1`,
-    audience: "authenticated",
-  };
-  let payload: JWTPayload;
-  try {
-    ({ payload } = await jwtVerify(token, await publicKeySet(env), options));
-  } catch (error) {
-    if (
-      typeof error === "object" &&
-      error !== null &&
-      "code" in error &&
-      error.code === "ERR_JWKS_NO_MATCHING_KEY"
-    ) {
-      ({ payload } = await jwtVerify(token, await publicKeySet(env, true), options));
-    } else {
-      throw error;
-    }
-  }
-  if (payload.role !== "authenticated" || payload.is_anonymous === true) {
-    throw new Error("Kein angemeldeter Nutzer");
-  }
-}
-
-async function hmacKey(env: Env): Promise<CryptoKey> {
-  if (signingKey === undefined || signingKeySecret !== env.SIGNING_SECRET) {
-    signingKey = await crypto.subtle.importKey(
-      "raw",
-      new TextEncoder().encode(env.SIGNING_SECRET),
-      { name: "HMAC", hash: "SHA-256" },
-      false,
-      ["sign", "verify"],
-    );
-    signingKeySecret = env.SIGNING_SECRET;
-  }
-  return signingKey;
-}
-
-function signedContent(bucket: string, path: string, expires: number): Uint8Array {
-  return new TextEncoder().encode(`${bucket}/${path}\n${expires}`);
-}
-
-function toHex(bytes: ArrayBuffer): string {
-  return [...new Uint8Array(bytes)]
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function fromHex(hex: string): Uint8Array {
-  const bytes = new Uint8Array(hex.length / 2);
-  for (let index = 0; index < bytes.length; index++) {
-    bytes[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
-  }
-  return bytes;
-}
-
-async function signature(
-  env: Env,
-  bucket: string,
-  path: string,
-  expires: number,
-): Promise<string> {
-  const key = await hmacKey(env);
-  return toHex(
-    await crypto.subtle.sign("HMAC", key, signedContent(bucket, path, expires)),
-  );
-}
-
-async function signatureValid(
-  env: Env,
-  bucket: string,
-  path: string,
-  expiresText: string,
-  signatureText: string,
-): Promise<boolean> {
-  const expires = Number(expiresText);
-  const now = Date.now() / 1000;
-  if (
-    !Number.isInteger(expires) ||
-    expires < now ||
-    expires > now + maximumValiditySeconds + signatureClockSkewSeconds
-  ) {
-    return false;
-  }
-  if (!signaturePattern.test(signatureText)) return false;
-  const key = await hmacKey(env);
-  return crypto.subtle.verify(
-    "HMAC",
-    key,
-    fromHex(signatureText),
-    signedContent(bucket, path, expires),
-  );
-}
-
-function bearerToken(request: Request): string | null {
-  const header = request.headers.get("Authorization") ?? "";
-  const match = /^Bearer\s+(.+)$/i.exec(header);
-  return match === null ? null : match[1];
-}
-
-async function loginRejection(request: Request, env: Env): Promise<string | null> {
-  const token = bearerToken(request);
+// Login
+async function findLoginRejection(request: Request, env: Env): Promise<string | null> {
+  const token = readBearerToken(request);
   if (token === null) return "missing_token";
   try {
     await verifyToken(token, env);
@@ -215,28 +153,112 @@ async function loginRejection(request: Request, env: Env): Promise<string | null
   }
 }
 
-const keySetUnavailableRejection = "key_set_unavailable";
-
-function loginError(): Response {
-  return errorResponse(401, "Nicht angemeldet");
+function readBearerToken(request: Request): string | null {
+  const authorizationHeader = request.headers.get("Authorization") ?? "";
+  const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader);
+  return match === null ? null : match[1];
 }
 
-function rejectionError(rejection: string): Response {
+async function verifyToken(token: string, env: Env): Promise<void> {
+  const options = {
+    issuer: `${getSupabaseBaseUrl(env)}/auth/v1`,
+    audience: "authenticated",
+  };
+  let payload: JWTPayload;
+  try {
+    ({ payload } = await jwtVerify(token, await getKeySet(env), options));
+  } catch (error) {
+    if (
+      typeof error === "object" &&
+      error !== null &&
+      "code" in error &&
+      error.code === "ERR_JWKS_NO_MATCHING_KEY"
+    ) {
+      ({ payload } = await jwtVerify(token, await getKeySet(env, true), options));
+    } else {
+      throw error;
+    }
+  }
+  if (payload.role !== "authenticated" || payload.is_anonymous === true) {
+    throw new Error("Kein angemeldeter Nutzer");
+  }
+}
+
+async function getKeySet(
+  env: Env,
+  shouldReload = false,
+): Promise<ReturnType<typeof createLocalJWKSet>> {
+  const configuredKeySetUrl = `${getSupabaseBaseUrl(env)}/auth/v1/.well-known/jwks.json`;
+  const cacheAgeMilliseconds = Date.now() - keySetLoadedAt;
+  const isCached = keySet !== undefined && keySetUrl === configuredKeySetUrl;
+  if (
+    isCached &&
+    cacheAgeMilliseconds <
+      (shouldReload ? keySetReloadCooldownMilliseconds : keySetLifetimeMilliseconds)
+  ) {
+    return keySet!;
+  }
+  let loadedKeySet: ReturnType<typeof createLocalJWKSet>;
+  try {
+    const response = await fetch(configuredKeySetUrl, {
+      headers: { "User-Agent": userAgent, Accept: "application/json" },
+      signal: AbortSignal.timeout(fetchTimeoutMilliseconds),
+    });
+    if (response.status !== 200) {
+      throw new KeySetUnavailable(`jwks_status_${response.status}`);
+    }
+    loadedKeySet = createLocalJWKSet((await response.json()) as JSONWebKeySet);
+  } catch (error) {
+    if (error instanceof KeySetUnavailable) throw error;
+    throw new KeySetUnavailable("jwks_unreachable");
+  }
+  keySet = loadedKeySet;
+  keySetUrl = configuredKeySetUrl;
+  keySetLoadedAt = Date.now();
+  return keySet;
+}
+
+function createLoginRejectionResponse(rejection: string): Response {
   return rejection === keySetUnavailableRejection
-    ? errorResponse(502, "Supabase nicht erreichbar")
-    : loginError();
+    ? createErrorResponse(502, "Supabase nicht erreichbar")
+    : createLoginErrorResponse();
 }
 
-class DatabaseUnavailable extends Error {}
+/** Baut die 401-Antwort für fehlende oder ungültige Logins */
+function createLoginErrorResponse(): Response {
+  return createErrorResponse(401, "Nicht angemeldet");
+}
 
-async function databaseCall(
+async function requireAdminToken(request: Request, env: Env): Promise<string | Response> {
+  const token = readBearerToken(request);
+  if (token === null) return createLoginErrorResponse();
+  try {
+    await verifyToken(token, env);
+  } catch (error) {
+    if (error instanceof KeySetUnavailable) {
+      return createErrorResponse(502, "Supabase nicht erreichbar");
+    }
+    return createLoginErrorResponse();
+  }
+  try {
+    if ((await callDatabase(env, token, "is_admin", {})) !== true) {
+      return createErrorResponse(403, "Keine Berechtigung");
+    }
+  } catch {
+    return createDatabaseErrorResponse();
+  }
+  return token;
+}
+
+// Datenbank
+async function callDatabase(
   env: Env,
   token: string,
   functionName: string,
   parameters: Record<string, unknown>,
 ): Promise<unknown> {
   try {
-    const response = await fetch(`${supabaseBase(env)}/rest/v1/rpc/${functionName}`, {
+    const response = await fetch(`${getSupabaseBaseUrl(env)}/rest/v1/rpc/${functionName}`, {
       method: "POST",
       headers: {
         apikey: env.SUPABASE_PUBLISHABLE_KEY,
@@ -255,36 +277,13 @@ async function databaseCall(
   }
 }
 
-function databaseError(): Response {
-  return errorResponse(502, "Datenbank nicht erreichbar");
+/** Baut die 502-Antwort für eine nicht erreichbare Datenbank */
+function createDatabaseErrorResponse(): Response {
+  return createErrorResponse(502, "Datenbank nicht erreichbar");
 }
 
-function storageError(): Response {
-  return errorResponse(502, "Speicher nicht erreichbar");
-}
-
-async function adminToken(request: Request, env: Env): Promise<string | Response> {
-  const token = bearerToken(request);
-  if (token === null) return loginError();
-  try {
-    await verifyToken(token, env);
-  } catch (error) {
-    if (error instanceof KeySetUnavailable) {
-      return errorResponse(502, "Supabase nicht erreichbar");
-    }
-    return loginError();
-  }
-  try {
-    if ((await databaseCall(env, token, "is_admin", {})) !== true) {
-      return errorResponse(403, "Keine Berechtigung");
-    }
-  } catch {
-    return databaseError();
-  }
-  return token;
-}
-
-function pathAllowed(path: string): boolean {
+// Anfragen
+function isPathAllowed(path: string): boolean {
   return (
     path.length > 0 &&
     !path.startsWith("/") &&
@@ -293,139 +292,23 @@ function pathAllowed(path: string): boolean {
   );
 }
 
-function errorResponse(status: number, message: string): Response {
-  return new Response(JSON.stringify({ error: message }), {
-    status,
-    headers: { "Content-Type": "application/json" },
-  });
-}
-
-function contentRange(range: R2Range, size: number): { start: number; end: number } {
-  if ("suffix" in range) {
-    const start = Math.max(0, size - range.suffix);
-    return { start, end: size - 1 };
-  }
-  const start = range.offset ?? 0;
-  const length = range.length ?? size - start;
-  return { start, end: Math.min(size, start + length) - 1 };
-}
-
-function objectHeaders(object: R2Object): Headers {
-  const headers = new Headers();
-  object.writeHttpMetadata(headers);
-  headers.set("ETag", object.httpEtag);
-  headers.set("Accept-Ranges", "bytes");
-  headers.set("Cache-Control", "private, max-age=3600");
-  headers.set("X-Content-Type-Options", "nosniff");
-  return headers;
-}
-
-function strongPreconditionFailed(request: Request, object: R2Object): boolean {
-  const ifMatch = request.headers.get("If-Match");
-  if (ifMatch !== null) {
-    return (
-      ifMatch.trim() !== "*" &&
-      !ifMatch.split(",").some((tag) => tag.trim() === object.httpEtag)
-    );
-  }
-  const ifUnmodifiedSince = request.headers.get("If-Unmodified-Since");
-  if (ifUnmodifiedSince === null) return false;
-  const since = Date.parse(ifUnmodifiedSince);
-  return !Number.isNaN(since) && Math.floor(object.uploaded.getTime() / 1000) * 1000 > since;
-}
-
-async function serveFile(
-  request: Request,
-  env: Env,
-  bucketName: string,
-  path: string,
-): Promise<Response> {
-  const bucket = bucketFor(env, bucketName);
-  if (bucket === undefined || !pathAllowed(path)) {
-    return errorResponse(404, "Nicht gefunden");
-  }
-  const url = new URL(request.url);
-  const expires = url.searchParams.get("expires");
-  const signatureText = url.searchParams.get("signature");
-  if (expires !== null && signatureText !== null) {
-    if (!(await signatureValid(env, bucketName, path, expires, signatureText))) {
-      return errorResponse(401, "Nicht angemeldet");
-    }
-  } else {
-    const rejection = await loginRejection(request, env);
-    if (rejection !== null) return rejectionError(rejection);
-  }
-
-  if (request.method === "HEAD") {
-    let head: R2Object | null;
-    try {
-      head = await bucket.head(path);
-    } catch {
-      return storageError();
-    }
-    if (head === null) return errorResponse(404, "Nicht gefunden");
-    const headers = objectHeaders(head);
-    headers.set("Content-Length", String(head.size));
-    return new Response(null, { headers });
-  }
-
-  let object: R2ObjectBody | R2Object | null;
-  try {
-    object = await bucket.get(path, {
-      range: request.headers,
-      onlyIf: request.headers,
-    });
-  } catch {
-    if (!request.headers.has("Range")) return storageError();
-    let head: R2Object | null;
-    try {
-      head = await bucket.head(path);
-    } catch {
-      return storageError();
-    }
-    if (head === null) return errorResponse(404, "Nicht gefunden");
-    return new Response(null, {
-      status: 416,
-      headers: { "Content-Range": `bytes */${head.size}` },
-    });
-  }
-  if (object === null) return errorResponse(404, "Nicht gefunden");
-  const headers = objectHeaders(object);
-  if (!("body" in object)) {
-    if (strongPreconditionFailed(request, object)) {
-      headers.set("Cache-Control", "no-store");
-      return new Response(null, { status: 412, headers });
-    }
-    return new Response(null, { status: 304, headers });
-  }
-  const range = object.range;
-  if (range !== undefined && request.headers.has("Range")) {
-    const { start, end } = contentRange(range, object.size);
-    headers.set("Content-Range", `bytes ${start}-${end}/${object.size}`);
-    headers.set("Content-Length", String(end - start + 1));
-    return new Response(object.body, { status: 206, headers });
-  }
-  headers.set("Content-Length", String(object.size));
-  return new Response(object.body, { headers });
-}
-
-async function limitedBody(request: Request, limit: number): Promise<string | null> {
-  if (Number(request.headers.get("Content-Length") ?? 0) > limit) return null;
+async function readLimitedBody(request: Request, maximumBytes: number): Promise<string | null> {
+  if (Number(request.headers.get("Content-Length") ?? 0) > maximumBytes) return null;
   if (request.body === null) return "";
   const reader = request.body.getReader();
   const chunks: Uint8Array[] = [];
-  let total = 0;
+  let totalBytes = 0;
   for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > limit) {
+    const { done: isDone, value: chunk } = await reader.read();
+    if (isDone) break;
+    totalBytes += chunk.byteLength;
+    if (totalBytes > maximumBytes) {
       await reader.cancel();
       return null;
     }
-    chunks.push(value);
+    chunks.push(chunk);
   }
-  const bytes = new Uint8Array(total);
+  const bytes = new Uint8Array(totalBytes);
   let offset = 0;
   for (const chunk of chunks) {
     bytes.set(chunk, offset);
@@ -434,29 +317,50 @@ async function limitedBody(request: Request, limit: number): Promise<string | nu
   return new TextDecoder().decode(bytes);
 }
 
+// Antworten
+function createErrorResponse(status: number, message: string): Response {
+  return new Response(JSON.stringify({ error: message }), {
+    status,
+    headers: { "Content-Type": "application/json" },
+  });
+}
+
+function createJsonResponse(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), {
+    status,
+    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+  });
+}
+
+/** Baut die 502-Antwort für einen nicht erreichbaren Speicher */
+function createStorageErrorResponse(): Response {
+  return createErrorResponse(502, "Speicher nicht erreichbar");
+}
+
+// Signieren
 async function signPaths(request: Request, env: Env): Promise<Response> {
-  const rejection = await loginRejection(request, env);
-  if (rejection !== null) return rejectionError(rejection);
-  let text: string | null;
+  const rejection = await findLoginRejection(request, env);
+  if (rejection !== null) return createLoginRejectionResponse(rejection);
+  let bodyText: string | null;
   try {
-    text = await limitedBody(request, maximumJsonBodyBytes);
+    bodyText = await readLimitedBody(request, maximumJsonBodyBytes);
   } catch {
-    return errorResponse(400, "Anfrage abgebrochen");
+    return createErrorResponse(400, "Anfrage abgebrochen");
   }
-  if (text === null) return errorResponse(413, "Anfrage zu groß");
-  let body: unknown;
+  if (bodyText === null) return createErrorResponse(413, "Anfrage zu groß");
+  let parsedBody: unknown;
   try {
-    body = JSON.parse(text);
+    parsedBody = JSON.parse(bodyText);
   } catch {
-    return errorResponse(400, "Ungültiges JSON");
+    return createErrorResponse(400, "Ungültiges JSON");
   }
-  const { bucket, paths, expiresIn } = (body ?? {}) as {
+  const { bucket: bucketName, paths, expiresIn } = (parsedBody ?? {}) as {
     bucket?: unknown;
     paths?: unknown;
     expiresIn?: unknown;
   };
-  if (typeof bucket !== "string" || bucketFor(env, bucket) === undefined) {
-    return errorResponse(400, "Unbekannter Bucket");
+  if (typeof bucketName !== "string" || findBucket(env, bucketName) === undefined) {
+    return createErrorResponse(400, "Unbekannter Bucket");
   }
   if (
     !Array.isArray(paths) ||
@@ -464,68 +368,202 @@ async function signPaths(request: Request, env: Env): Promise<Response> {
     paths.length > maximumPathsPerRequest ||
     !paths.every(
       (path) =>
-        typeof path === "string" && path.length <= maximumPathLength && pathAllowed(path),
+        typeof path === "string" && path.length <= maximumPathLength && isPathAllowed(path),
     )
   ) {
-    return errorResponse(400, "Ungültige Pfade");
+    return createErrorResponse(400, "Ungültige Pfade");
   }
-  const validity =
+  const validitySeconds =
     typeof expiresIn === "number" && Number.isFinite(expiresIn) && expiresIn > 0
-      ? Math.min(Math.floor(expiresIn), maximumValiditySeconds)
-      : maximumValiditySeconds;
-  const expires = Math.floor(Date.now() / 1000) + validity;
+      ? Math.min(Math.floor(expiresIn), maximumSignatureValiditySeconds)
+      : maximumSignatureValiditySeconds;
+  const expiresAt = Math.floor(Date.now() / 1000) + validitySeconds;
   const origin = new URL(request.url).origin;
-  const urls = await Promise.all(
+  const signedUrls = await Promise.all(
     (paths as string[]).map(async (path) => ({
       path,
       url:
-        `${origin}/${bucket}/${encodeURIComponent(path)}` +
-        `?expires=${expires}&signature=${await signature(env, bucket, path, expires)}`,
-      expiresAt: expires,
+        `${origin}/${bucketName}/${encodeURIComponent(path)}` +
+        `?expires=${expiresAt}&signature=${await createSignature(env, bucketName, path, expiresAt)}`,
+      expiresAt,
     })),
   );
-  return new Response(JSON.stringify({ urls }), {
+  return new Response(JSON.stringify({ urls: signedUrls }), {
     headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
   });
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-  });
+async function createSignature(
+  env: Env,
+  bucketName: string,
+  path: string,
+  expiresAt: number,
+): Promise<string> {
+  const key = await getSigningKey(env);
+  return encodeHex(
+    await crypto.subtle.sign("HMAC", key, encodeSignedContent(bucketName, path, expiresAt)),
+  );
 }
 
-async function storeFile(
+function encodeHex(bytes: ArrayBuffer): string {
+  return [...new Uint8Array(bytes)]
+    .map((byte) => byte.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+async function getSigningKey(env: Env): Promise<CryptoKey> {
+  if (signingKey === undefined || signingKeySecret !== env.SIGNING_SECRET) {
+    signingKey = await crypto.subtle.importKey(
+      "raw",
+      new TextEncoder().encode(env.SIGNING_SECRET),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign", "verify"],
+    );
+    signingKeySecret = env.SIGNING_SECRET;
+  }
+  return signingKey;
+}
+
+/**
+ * Kodiert Bucket, Pfad und Ablaufzeitpunkt als Inhalt der Signatur
+ * Format nie ändern, sonst werden alle ausgegebenen Signaturen ungültig
+ */
+function encodeSignedContent(bucketName: string, path: string, expiresAt: number): Uint8Array {
+  return new TextEncoder().encode(`${bucketName}/${path}\n${expiresAt}`);
+}
+
+// Löschen
+async function deleteUnusedFiles(request: Request, env: Env): Promise<Response> {
+  const token = await requireAdminToken(request, env);
+  if (token instanceof Response) return token;
+  let bodyText: string | null;
+  try {
+    bodyText = await readLimitedBody(request, maximumJsonBodyBytes);
+  } catch {
+    return createErrorResponse(400, "Anfrage abgebrochen");
+  }
+  if (bodyText === null) return createErrorResponse(413, "Anfrage zu groß");
+  let parsedBody: unknown;
+  try {
+    parsedBody = JSON.parse(bodyText);
+  } catch {
+    return createErrorResponse(400, "Ungültiges JSON");
+  }
+  const { bucket: bucketName, names: paths } = (parsedBody ?? {}) as {
+    bucket?: unknown;
+    names?: unknown;
+  };
+  if (typeof bucketName !== "string") return createErrorResponse(400, "Unbekannter Bucket");
+  const bucket = findBucket(env, bucketName);
+  if (bucket === undefined) return createErrorResponse(400, "Unbekannter Bucket");
+  if (
+    !Array.isArray(paths) ||
+    paths.length === 0 ||
+    paths.length > maximumPathsPerRequest ||
+    !paths.every(
+      (path) =>
+        typeof path === "string" && path.length <= maximumPathLength && isPathAllowed(path),
+    )
+  ) {
+    return createErrorResponse(400, "Ungültige Namen");
+  }
+  let metadataEntries: (R2Object | null)[];
+  try {
+    metadataEntries = await Promise.all(
+      [...new Set(paths as string[])].map((path) => bucket.head(path)),
+    );
+  } catch {
+    return createStorageErrorResponse();
+  }
+  const files = metadataEntries
+    .filter((metadata): metadata is R2Object => metadata !== null)
+    .map((metadata) => ({
+      bucket: bucketName,
+      name: metadata.key,
+      uploaded_at: metadata.uploaded.toISOString(),
+    }));
+  if (files.length === 0) return createJsonResponse({ deleted: [] });
+  let rows: unknown;
+  try {
+    rows = await callDatabase(env, token, "unused_files", { files });
+  } catch {
+    return createDatabaseErrorResponse();
+  }
+  if (!Array.isArray(rows)) return createDatabaseErrorResponse();
+  const requestedPaths = new Set(files.map((file) => file.name));
+  const deletablePaths = (rows as { bucket?: unknown; name?: unknown }[])
+    .filter((row) => row.bucket === bucketName && typeof row.name === "string")
+    .map((row) => row.name as string)
+    .filter((path) => requestedPaths.has(path));
+  if (deletablePaths.length > 0) {
+    try {
+      await bucket.delete(deletablePaths);
+    } catch {
+      return createStorageErrorResponse();
+    }
+  }
+  return createJsonResponse({ deleted: deletablePaths });
+}
+
+// Auflisten
+async function listFiles(request: Request, env: Env, bucketName: string): Promise<Response> {
+  const bucket = findBucket(env, bucketName);
+  if (bucket === undefined) return createErrorResponse(404, "Nicht gefunden");
+  const token = await requireAdminToken(request, env);
+  if (token instanceof Response) return token;
+  const files: { bucket: string; name: string; bytes: number; uploaded_at: string }[] = [];
+  let cursor: string | undefined;
+  try {
+    do {
+      const page = await bucket.list({ limit: listPageSize, cursor });
+      for (const object of page.objects) {
+        files.push({
+          bucket: bucketName,
+          name: object.key,
+          bytes: object.size,
+          uploaded_at: object.uploaded.toISOString(),
+        });
+      }
+      cursor = page.truncated ? page.cursor : undefined;
+    } while (cursor !== undefined);
+  } catch {
+    return createStorageErrorResponse();
+  }
+  return createJsonResponse({ files });
+}
+
+// Hochladen
+async function uploadFile(
   request: Request,
   env: Env,
   context: ExecutionContext,
   bucketName: string,
   path: string,
 ): Promise<Response> {
-  const bucket = bucketFor(env, bucketName);
+  const bucket = findBucket(env, bucketName);
   if (bucket === undefined || !uploadTypes[bucketName].pattern.test(path)) {
-    return errorResponse(400, "Ungültiger Dateiname");
+    return createErrorResponse(400, "Ungültiger Dateiname");
   }
-  const token = await adminToken(request, env);
+  const token = await requireAdminToken(request, env);
   if (token instanceof Response) return token;
-  const length = Number(request.headers.get("Content-Length"));
-  if (!Number.isInteger(length) || length <= 0 || request.body === null) {
-    return errorResponse(411, "Dateigröße fehlt");
+  const contentLength = Number(request.headers.get("Content-Length"));
+  if (!Number.isInteger(contentLength) || contentLength <= 0 || request.body === null) {
+    return createErrorResponse(411, "Dateigröße fehlt");
   }
   const sha256 = request.headers.get(sha256Header) ?? "";
   if (!sha256Pattern.test(sha256)) {
-    return errorResponse(400, "Prüfsumme fehlt");
+    return createErrorResponse(400, "Prüfsumme fehlt");
   }
-  const referencedBefore = await fileReferenced(env, token, bucketName, path);
-  if (referencedBefore instanceof Response) return referencedBefore;
-  if (referencedBefore) return errorResponse(409, "Datei gehört schon zu einem Song");
+  const isAlreadyReferenced = await isFileReferenced(env, token, bucketName, path);
+  if (isAlreadyReferenced instanceof Response) return isAlreadyReferenced;
+  if (isAlreadyReferenced) return createErrorResponse(409, "Datei gehört schon zu einem Song");
   try {
     if ((await bucket.head(path)) !== null) {
-      return errorResponse(409, "Datei existiert schon");
+      return createErrorResponse(409, "Datei existiert schon");
     }
   } catch {
-    return storageError();
+    return createStorageErrorResponse();
   }
   const upload = putAndVerify(env, token, bucket, bucketName, path, request.body, sha256);
   context.waitUntil(upload);
@@ -549,204 +587,199 @@ async function putAndVerify(
       sha256,
     });
   } catch {
-    return storageError();
+    return createStorageErrorResponse();
   }
-  if (object === null) return errorResponse(409, "Datei existiert schon");
+  if (object === null) return createErrorResponse(409, "Datei existiert schon");
   return (
-    (await removeIfReferenced(env, token, bucket, bucketName, path)) ??
-    jsonResponse({ name: object.key, bytes: object.size }, 201)
+    (await deleteIfReferenced(env, token, bucket, bucketName, path)) ??
+    createJsonResponse({ name: object.key, bytes: object.size }, 201)
   );
 }
 
-async function removeIfReferenced(
+async function deleteIfReferenced(
   env: Env,
   token: string,
   bucket: R2Bucket,
   bucketName: string,
   path: string,
 ): Promise<Response | null> {
-  const referenced = await fileReferenced(env, token, bucketName, path);
-  if (referenced === false) return null;
+  const isReferenced = await isFileReferenced(env, token, bucketName, path);
+  if (isReferenced === false) return null;
   try {
     await bucket.delete(path);
   } catch {
     try {
       await bucket.delete(path);
     } catch {
-      return storageError();
+      return createStorageErrorResponse();
     }
   }
-  if (referenced instanceof Response) return referenced;
-  return errorResponse(409, "Datei gehört schon zu einem Song");
+  if (isReferenced instanceof Response) return isReferenced;
+  return createErrorResponse(409, "Datei gehört schon zu einem Song");
 }
 
-async function fileReferenced(
+async function isFileReferenced(
   env: Env,
   token: string,
   bucketName: string,
   path: string,
 ): Promise<boolean | Response> {
-  let referenced: unknown;
+  let isReferenced: unknown;
   try {
-    referenced = await databaseCall(env, token, "file_is_referenced", {
+    isReferenced = await callDatabase(env, token, "file_is_referenced", {
       bucket_name: bucketName,
       file_name: path,
     });
   } catch {
-    return databaseError();
+    return createDatabaseErrorResponse();
   }
-  if (typeof referenced !== "boolean") return databaseError();
-  return referenced;
+  if (typeof isReferenced !== "boolean") return createDatabaseErrorResponse();
+  return isReferenced;
 }
 
-async function deleteUnusedFiles(request: Request, env: Env): Promise<Response> {
-  const token = await adminToken(request, env);
-  if (token instanceof Response) return token;
-  let text: string | null;
-  try {
-    text = await limitedBody(request, maximumJsonBodyBytes);
-  } catch {
-    return errorResponse(400, "Anfrage abgebrochen");
+// Ausliefern
+async function serveFile(
+  request: Request,
+  env: Env,
+  bucketName: string,
+  path: string,
+): Promise<Response> {
+  const bucket = findBucket(env, bucketName);
+  if (bucket === undefined || !isPathAllowed(path)) {
+    return createErrorResponse(404, "Nicht gefunden");
   }
-  if (text === null) return errorResponse(413, "Anfrage zu groß");
-  let body: unknown;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    return errorResponse(400, "Ungültiges JSON");
+  const url = new URL(request.url);
+  const expiresAtText = url.searchParams.get("expires");
+  const signatureText = url.searchParams.get("signature");
+  if (expiresAtText !== null && signatureText !== null) {
+    if (!(await isSignatureValid(env, bucketName, path, expiresAtText, signatureText))) {
+      return createErrorResponse(401, "Nicht angemeldet");
+    }
+  } else {
+    const rejection = await findLoginRejection(request, env);
+    if (rejection !== null) return createLoginRejectionResponse(rejection);
   }
-  const { bucket: bucketName, names } = (body ?? {}) as {
-    bucket?: unknown;
-    names?: unknown;
-  };
-  if (typeof bucketName !== "string") return errorResponse(400, "Unbekannter Bucket");
-  const bucket = bucketFor(env, bucketName);
-  if (bucket === undefined) return errorResponse(400, "Unbekannter Bucket");
+
+  if (request.method === "HEAD") {
+    let objectMetadata: R2Object | null;
+    try {
+      objectMetadata = await bucket.head(path);
+    } catch {
+      return createStorageErrorResponse();
+    }
+    if (objectMetadata === null) return createErrorResponse(404, "Nicht gefunden");
+    const headers = createObjectHeaders(objectMetadata);
+    headers.set("Content-Length", String(objectMetadata.size));
+    return new Response(null, { headers });
+  }
+
+  let object: R2ObjectBody | R2Object | null;
+  try {
+    object = await bucket.get(path, {
+      range: request.headers,
+      onlyIf: request.headers,
+    });
+  } catch {
+    if (!request.headers.has("Range")) return createStorageErrorResponse();
+    let objectMetadata: R2Object | null;
+    try {
+      objectMetadata = await bucket.head(path);
+    } catch {
+      return createStorageErrorResponse();
+    }
+    if (objectMetadata === null) return createErrorResponse(404, "Nicht gefunden");
+    return new Response(null, {
+      status: 416,
+      headers: { "Content-Range": `bytes */${objectMetadata.size}` },
+    });
+  }
+  if (object === null) return createErrorResponse(404, "Nicht gefunden");
+  const headers = createObjectHeaders(object);
+  if (!("body" in object)) {
+    if (didStrongPreconditionFail(request, object)) {
+      headers.set("Cache-Control", "no-store");
+      return new Response(null, { status: 412, headers });
+    }
+    return new Response(null, { status: 304, headers });
+  }
+  const range = object.range;
+  if (range !== undefined && request.headers.has("Range")) {
+    const { start, end } = computeContentRange(range, object.size);
+    headers.set("Content-Range", `bytes ${start}-${end}/${object.size}`);
+    headers.set("Content-Length", String(end - start + 1));
+    return new Response(object.body, { status: 206, headers });
+  }
+  headers.set("Content-Length", String(object.size));
+  return new Response(object.body, { headers });
+}
+
+async function isSignatureValid(
+  env: Env,
+  bucketName: string,
+  path: string,
+  expiresAtText: string,
+  signatureText: string,
+): Promise<boolean> {
+  const expiresAt = Number(expiresAtText);
+  const nowSeconds = Date.now() / 1000;
   if (
-    !Array.isArray(names) ||
-    names.length === 0 ||
-    names.length > maximumPathsPerRequest ||
-    !names.every(
-      (name) => typeof name === "string" && name.length <= maximumPathLength && pathAllowed(name),
-    )
+    !Number.isInteger(expiresAt) ||
+    expiresAt < nowSeconds ||
+    expiresAt > nowSeconds + maximumSignatureValiditySeconds + signatureClockSkewSeconds
   ) {
-    return errorResponse(400, "Ungültige Namen");
+    return false;
   }
-  let heads: (R2Object | null)[];
-  try {
-    heads = await Promise.all(
-      [...new Set(names as string[])].map((name) => bucket.head(name)),
+  if (!signaturePattern.test(signatureText)) return false;
+  const key = await getSigningKey(env);
+  return crypto.subtle.verify(
+    "HMAC",
+    key,
+    decodeHex(signatureText),
+    encodeSignedContent(bucketName, path, expiresAt),
+  );
+}
+
+function decodeHex(hex: string): Uint8Array {
+  const bytes = new Uint8Array(hex.length / 2);
+  for (let index = 0; index < bytes.length; index++) {
+    bytes[index] = parseInt(hex.slice(index * 2, index * 2 + 2), 16);
+  }
+  return bytes;
+}
+
+function createObjectHeaders(object: R2Object): Headers {
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  headers.set("ETag", object.httpEtag);
+  headers.set("Accept-Ranges", "bytes");
+  headers.set("Cache-Control", "private, max-age=3600");
+  headers.set("X-Content-Type-Options", "nosniff");
+  return headers;
+}
+
+function didStrongPreconditionFail(request: Request, object: R2Object): boolean {
+  const ifMatch = request.headers.get("If-Match");
+  if (ifMatch !== null) {
+    return (
+      ifMatch.trim() !== "*" &&
+      !ifMatch.split(",").some((entityTag) => entityTag.trim() === object.httpEtag)
     );
-  } catch {
-    return storageError();
   }
-  const files = heads
-    .filter((head): head is R2Object => head !== null)
-    .map((head) => ({
-      bucket: bucketName,
-      name: head.key,
-      uploaded_at: head.uploaded.toISOString(),
-    }));
-  if (files.length === 0) return jsonResponse({ deleted: [] });
-  let rows: unknown;
-  try {
-    rows = await databaseCall(env, token, "unused_files", { files });
-  } catch {
-    return databaseError();
-  }
-  if (!Array.isArray(rows)) return databaseError();
-  const requested = new Set(files.map((file) => file.name));
-  const deletable = (rows as { bucket?: unknown; name?: unknown }[])
-    .filter((row) => row.bucket === bucketName && typeof row.name === "string")
-    .map((row) => row.name as string)
-    .filter((name) => requested.has(name));
-  if (deletable.length > 0) {
-    try {
-      await bucket.delete(deletable);
-    } catch {
-      return storageError();
-    }
-  }
-  return jsonResponse({ deleted: deletable });
+  const ifUnmodifiedSince = request.headers.get("If-Unmodified-Since");
+  if (ifUnmodifiedSince === null) return false;
+  const sinceMilliseconds = Date.parse(ifUnmodifiedSince);
+  return (
+    !Number.isNaN(sinceMilliseconds) &&
+    Math.floor(object.uploaded.getTime() / 1000) * 1000 > sinceMilliseconds
+  );
 }
 
-async function listFiles(request: Request, env: Env, bucketName: string): Promise<Response> {
-  const bucket = bucketFor(env, bucketName);
-  if (bucket === undefined) return errorResponse(404, "Nicht gefunden");
-  const token = await adminToken(request, env);
-  if (token instanceof Response) return token;
-  const files: { bucket: string; name: string; bytes: number; uploaded_at: string }[] = [];
-  let cursor: string | undefined;
-  try {
-    do {
-      const page = await bucket.list({ limit: listPageSize, cursor });
-      for (const object of page.objects) {
-        files.push({
-          bucket: bucketName,
-          name: object.key,
-          bytes: object.size,
-          uploaded_at: object.uploaded.toISOString(),
-        });
-      }
-      cursor = page.truncated ? page.cursor : undefined;
-    } while (cursor !== undefined);
-  } catch {
-    return storageError();
+function computeContentRange(range: R2Range, size: number): { start: number; end: number } {
+  if ("suffix" in range) {
+    const start = Math.max(0, size - range.suffix);
+    return { start, end: size - 1 };
   }
-  return jsonResponse({ files });
+  const start = range.offset ?? 0;
+  const length = range.length ?? size - start;
+  return { start, end: Math.min(size, start + length) - 1 };
 }
-
-export default {
-  async fetch(request: Request, env: Env, context: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    if (url.pathname === "/health") {
-      if (request.method !== "GET" && request.method !== "HEAD") {
-        return errorResponse(405, "Nur GET und HEAD");
-      }
-      return new Response(
-        request.method === "HEAD" ? null : JSON.stringify({ ok: true }),
-        {
-          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
-        },
-      );
-    }
-    if (url.pathname === "/health/storage") {
-      if (request.method !== "GET") return errorResponse(405, "Nur GET");
-      if (Date.now() - storageHealthCheckedAt >= storageHealthLifetimeMilliseconds) {
-        try {
-          await env.AUDIO.head(storageHealthKey);
-        } catch {
-          return storageError();
-        }
-        storageHealthCheckedAt = Date.now();
-      }
-      return jsonResponse({ ok: true });
-    }
-    if (url.pathname === "/sign") {
-      if (request.method !== "POST") return errorResponse(405, "Nur POST");
-      return signPaths(request, env);
-    }
-    if (url.pathname === "/delete") {
-      if (request.method !== "POST") return errorResponse(405, "Nur POST");
-      return deleteUnusedFiles(request, env);
-    }
-    if (url.pathname.startsWith("/list/")) {
-      if (request.method !== "GET") return errorResponse(405, "Nur GET");
-      return listFiles(request, env, url.pathname.slice("/list/".length));
-    }
-    if (request.method !== "GET" && request.method !== "HEAD" && request.method !== "PUT") {
-      return errorResponse(405, "Nur GET, HEAD und PUT");
-    }
-    const separator = url.pathname.indexOf("/", 1);
-    if (separator < 0) return errorResponse(404, "Nicht gefunden");
-    const bucketName = url.pathname.slice(1, separator);
-    let path: string;
-    try {
-      path = decodeURIComponent(url.pathname.slice(separator + 1));
-    } catch {
-      return errorResponse(400, "Ungültiger Pfad");
-    }
-    if (request.method === "PUT") return storeFile(request, env, context, bucketName, path);
-    return serveFile(request, env, bucketName, path);
-  },
-} satisfies ExportedHandler<Env>;
