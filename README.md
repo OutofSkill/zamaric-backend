@@ -88,6 +88,7 @@ Das Schema steht als SQL in `supabase/migrations/`. Jede Migration wird einmal i
 | `20261123120000_backend_hardening` | Pfade nur noch als `<uuid>.mp3` bzw. `<uuid>.pdf`, ungenutzte Hilfsfunktionen (`file_is_approved`, `song_is_pending`, `playback_is_pending`) entfernt, `file_is_unused`, `is_clean_name` und `release_time` nicht mehr für `authenticated` aufrufbar, keine Schreibrechte mehr für `anon`/`authenticated` auf allen Tabellen außer `profiles` und `user_instrument` (dort nur noch, was die Policies erlauben), `file_is_referenced` wirft bei unbekanntem Bucket `unknown_bucket` |
 | `20261123130000_hardening_followup` | `update_song` schreibt Verlag und Link nur bei einer Änderung und meldet auch reine Verlag/Link-Änderungen und verworfene wartende Änderungen per ntfy; Freigabe-Frist und `notification.sent_at` mit `clock_timestamp()`; `is_clean_name` sperrt auch Zeilen- und Absatztrenner (U+2028/U+2029); keine Schreibrechte mehr für `anon`/`authenticated` auf `instrument_part` und den Sequenzen, auch nicht für künftige Tabellen und Sequenzen (`alter default privileges`) |
 | `20261123140000_content_checks` | `integrity_report(files)` mit neuen Prüfungen `song_without_content`, `duplicate_name_normalized`, `name_not_normalized`, `whitespace_in_name`, `default_level_missing`; `content_snapshot()` für die Inhaltsprüfung der Entwicklerseite |
+| `20261214120000_audio_conversion` | VBR-MP3 in CBR 320: Tabelle `audio_conversion`, `apply_audio_conversion()`, `record_audio_conversions()`, `revert_audio_conversions()`; `file_is_unused` schützt Originale 14 Tage und 1 Stunde |
 
 ### Datenmodell
 
@@ -273,6 +274,22 @@ Gehört nicht zu den Inhalten der App, `content_version()` und der Sync lesen si
 | `request_id` | bigint | ID von `net.http_post`, zeigt für ein paar Stunden auf `net._http_response` |
 | `sent_at` | timestamptz | |
 
+**`audio_conversion`**: jede MP3 (Playback oder Einzähler), die das Upload-Tool oder die Entwicklerseite in CBR 320 umgewandelt hat (siehe README von `zamaric-toolchain` → „MP3-Umwandlung“). Geschrieben nur von den drei Funktionen unter [Umwandlung in CBR 320](#umwandlung-in-cbr-320).
+
+| Spalte | Typ | Regeln |
+|---|---|---|
+| `id` | bigint | |
+| `table_name` | text | `count_in` oder `playback` |
+| `row_id` | bigint | Zeile in `table_name`, ohne Fremdschlüssel (die Zeile darf später verschwinden). Beim Upload die Zeile, die eine wartende Änderung ersetzt (`replaces_id`), sonst die Zeile selbst |
+| `source_path` | text | Original in R2 (`<uuid>.mp3`). `null` beim Upload, dort kommt das Original nie nach R2 |
+| `source_sha256` | text | Prüfsumme des Originals (64 Hex-Zeichen) |
+| `source_duration_ms` | integer | Länge des Originals, > 0. `null` genau dann, wenn `source_path` `null` ist |
+| `converted_path` | text | neue Datei (`<uuid>.mp3`), einmalig |
+| `converted_sha256` | text | 64 Hex-Zeichen |
+| `converted_duration_ms` | integer | > 0 |
+| `converted_at` | timestamptz | |
+| `reverted_at` | timestamptz | gesetzt, wenn „Zurücknehmen“ die Zeile wieder aufs Original gestellt hat. Nur mit `source_path` |
+
 #### Saubere Schreibweise
 
 `private.is_clean_name()` prüft `song.name`, `song.publisher_name`, `playback.type` und `count_in.name`: nicht leer, höchstens 100 Zeichen, kein Leerzeichen am Anfang oder Ende, keine Steuer- oder Formatzeichen (Unicode `Cc`/`Cf`) und keine Zeilen- oder Absatztrenner (U+2028/U+2029). Die Regel hängt an den Tabellen und gilt deshalb auch für Einträge im SQL-Editor.
@@ -289,10 +306,11 @@ RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nichts.
 | `user_instrument` | eigene lesen, hinzufügen, entfernen | wie Angemeldete |
 | `admin` | nichts | nichts |
 | `notification` | nichts | lesen |
+| `audio_conversion` | nichts | lesen, schreiben nur über die Funktionen unter [Umwandlung in CBR 320](#umwandlung-in-cbr-320) |
 | Dateien in R2 (über den Storage-Worker) | jede Datei lesen | lesen, hochladen, auflisten, unbenutzte Dateien löschen |
 
 - Ändern oder Löschen von Inhalten darf niemand direkt über die API. `anon` und `authenticated` haben auf allen Tabellen außer `profiles` und `user_instrument` nur Leserechte. Schreiben dürfen sie nur, was die Policies erlauben: das eigene Profil ändern (`profiles`), eigene Instrumente hinzufügen und entfernen (`user_instrument`). Auf der View `instrument_part` haben sie nur Leserechte, auf den Sequenzen gar keine. Neue Tabellen, die `postgres` in `public` anlegt, bekommen für `anon` und `authenticated` nur Leserechte, neue Sequenzen gar keine (`alter default privileges` in `20261123130000_hardening_followup`). Admins ändern Songs nur über `update_song()`, die selbst prüft, was erlaubt ist. Alles andere macht Phil im Dashboard oder SQL-Editor, Dateien in R2 nur über den Storage-Worker.
-- **Unbenutzte Dateien** (`private.file_is_unused()`): keine Zeile zeigt auf sie (auch keine wartende), der Name hat die Form `<uuid>.mp3` / `<uuid>.pdf`, und sie ist älter als eine Stunde. Nur solche Dateien dürfen Admins löschen. So erwischt das Aufräumen nie eine Datei, die gerade erst hochgeladen wird.
+- **Unbenutzte Dateien** (`private.file_is_unused()`): keine Zeile zeigt auf sie (auch keine wartende), der Name hat die Form `<uuid>.mp3` / `<uuid>.pdf`, sie ist älter als eine Stunde, und sie ist kein Original einer MP3-Umwandlung der letzten 14 Tage und 1 Stunde (`audio_conversion.source_path`, nicht zurückgenommen; die Stunde ist Puffer zum 14-Tage-Fenster von `revert_audio_conversions()`). Nur solche Dateien dürfen Admins löschen. So erwischt das Aufräumen nie eine Datei, die gerade erst hochgeladen wird, und „Zurücknehmen“ findet seine Originale noch.
 - Kategorien, Level, Instrumente und Stimmen pflegt nur Phil.
 - Hilfsfunktionen liegen im Schema `private` und sind nicht über die API aufrufbar: `is_admin()`, `is_clean_name()`, `song_is_approved()`, `playback_is_approved()`, `file_is_unused()`, `release_time()`, `send_ntfy()`, `apply_song_changes()`, `apply_due_song_changes()`, `file_rows()` (alle Datei-Zeilen mit Bucket, für die Prüfungen der Entwicklerseite).
 
@@ -364,6 +382,21 @@ end $$;
 **`unused_files(files)`**: Aus einer Dateiliste von R2 (`[{"bucket", "name", "uploaded_at"}]`, wie sie `GET /list/<bucket>` des Storage-Workers liefert) die Dateien (`bucket`, `name`), die als unbenutzt gelöscht werden dürfen (siehe [Rechte](#rechte-rls)). Für Nicht-Admins leer.
 
 **`file_is_referenced(bucket_name, file_name)`**: `true`, wenn irgendeine Zeile (sichtbar oder wartend) auf die Datei zeigt (`audio`: `playback` und `count_in`, `sheet_music`: `sheet_music`). Der Storage-Worker fragt das vor und nach dem Speichern jeder Datei, damit niemand eine Datei erst nach der Freigabe hochladen kann. Nur für Admins (sonst `forbidden`), bei einem anderen Bucket `unknown_bucket`.
+
+### Umwandlung in CBR 320
+
+Aus `20261214120000_audio_conversion`. Alle drei laufen als Besitzer (`security definer`, `search_path ''`), dürfen nur von `authenticated` aufgerufen werden und prüfen zuerst `private.is_admin()` (sonst `forbidden`). Sie gehen an der Freigabe vorbei: Eine umgewandelte Datei ist sofort live, ohne ntfy. Inhaltlich ändert sich nichts, die App lädt nur die neue Datei, weil sich `path` ändert.
+
+**`apply_audio_conversion(kind, row_id, expected_path, converted_path, converted_sha256, converted_duration_ms, source_sha256)`**: stellt eine Zeile von `count_in` oder `playback` (sichtbar oder wartend) auf die umgewandelte Datei um, die Container 2 der Entwicklerseite schon hochgeladen hat. Sperrt Song und Zeile, dann:
+
+- `conflict`, wenn es die Zeile nicht mehr gibt oder `path` bzw. `sha256` nicht mehr `expected_path` bzw. `source_sha256` sind (die Zeile hat sich seit dem Lesen geändert).
+- `rehearsal_mark_beyond_end`, wenn ein Buchstabe des Playbacks oder einer wartenden Änderung ohne eigene MP3, die es ersetzt, hinter `converted_duration_ms` liegt.
+- Setzt `path`, `sha256` und `duration_ms`; bei einem Playback auch `sha256` und `duration_ms` wartender Änderungen ohne eigene MP3, die es ersetzen (die übernehmen sonst bei der Freigabe die alten Werte). Schreibt eine Zeile in `audio_conversion` mit Original-Pfad und -Länge.
+- `invalid_conversion` bei falscher Form oder verletzter Regel der Tabellen.
+
+**`record_audio_conversions(conversions)`**: Das Upload-Tool meldet nach `import_song`/`update_song` seine umgewandelten Dateien (`[{"path", "source_sha256"}]`, `path` = Dateiname im Bucket). Je Eintrag sucht sie die Zeile in `count_in`, dann in `playback`, und schreibt eine Zeile in `audio_conversion` ohne `source_path`; als `row_id` die Zeile, die eine wartende Änderung ersetzt (`coalesce(replaces_id, id)`), weil die wartende Zeile bei der Freigabe verschwindet. Unbekannte Pfade, Zeilen ohne Prüfsumme und schon eingetragene Pfade überspringt sie. Gibt die Zahl der eingetragenen Zeilen zurück. `invalid_conversion` bei falscher Form.
+
+**`revert_audio_conversions()`**: „Zurücknehmen“ der Entwicklerseite. Stellt jede Umwandlung der letzten 14 Tage mit Original und ohne `reverted_at` wieder auf das Original (`path`, `sha256`, `duration_ms` und wie oben die wartenden Änderungen ohne eigene MP3), wenn noch eine Zeile auf die umgewandelte Datei zeigt und kein Buchstabe hinter der Länge des Originals liegt, und setzt `reverted_at`. Die Zeile sucht sie über `path = converted_path` (einmalig je Tabelle), nicht über `row_id`: Hat eine Freigabe die Datei von einer wartenden Zeile in die ersetzte kopiert, steht sie dort. Nach dem Sperren des Songs sucht sie noch einmal, damit eine gleichzeitige Freigabe (`apply_due_song_changes`) nicht dazwischenkommt. Alles andere bleibt, wie es ist. Gibt die Zahl der zurückgenommenen Zeilen zurück.
 
 ### Funktionen der Entwicklerseite
 
