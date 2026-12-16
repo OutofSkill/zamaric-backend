@@ -1,6 +1,9 @@
 // Pakete
 import { createLocalJWKSet, jwtVerify, type JSONWebKeySet, type JWTPayload } from "jose";
 
+// Eigene Dateien
+import { scanMp3Bitrates } from "./mp3_bitrate_scan.js";
+
 // Konfiguration
 interface Env {
   AUDIO: R2Bucket; // R2-Bucket für Playbacks und Einzähler
@@ -13,6 +16,7 @@ interface Env {
 const maximumSignatureValiditySeconds = 12 * 60 * 60; // Längste Gültigkeit einer Signatur
 const maximumPathsPerRequest = 100; // Höchstzahl an Pfaden pro Anfrage
 const maximumJsonBodyBytes = 64 * 1024; // Größte erlaubte JSON-Anfrage in Bytes
+const maximumAudioUploadBytes = 30 * 1024 * 1024; // Größte MP3 beim Hochladen, wird zum Prüfen ganz gelesen
 const maximumPathLength = 512; // Längster erlaubter Pfad in Zeichen
 const listPageSize = 1000; // Seitengröße beim Auflisten eines Buckets
 const signaturePattern = /^[0-9a-f]{64}$/; // Format einer Signatur aus 64 Hex-Zeichen
@@ -551,6 +555,10 @@ async function uploadFile(
   if (!Number.isInteger(contentLength) || contentLength <= 0 || request.body === null) {
     return createErrorResponse(411, "Dateigröße fehlt");
   }
+  const shouldScanBitrates = bucketName === "audio";
+  if (shouldScanBitrates && contentLength > maximumAudioUploadBytes) {
+    return createErrorResponse(413, "Datei zu groß");
+  }
   const sha256 = request.headers.get(sha256Header) ?? "";
   if (!sha256Pattern.test(sha256)) {
     return createErrorResponse(400, "Prüfsumme fehlt");
@@ -565,9 +573,34 @@ async function uploadFile(
   } catch {
     return createStorageErrorResponse();
   }
-  const upload = putAndVerify(env, token, bucket, bucketName, path, request.body, sha256);
+  let body: ReadableStream | Uint8Array = request.body;
+  if (shouldScanBitrates) {
+    const mp3Bytes = await readMp3Upload(request, contentLength);
+    if (mp3Bytes instanceof Response) return mp3Bytes;
+    body = mp3Bytes;
+  }
+  const upload = putAndVerify(env, token, bucket, bucketName, path, body, sha256);
   context.waitUntil(upload);
   return upload;
+}
+
+async function readMp3Upload(
+  request: Request,
+  contentLength: number,
+): Promise<Uint8Array | Response> {
+  let mp3Bytes: Uint8Array;
+  try {
+    mp3Bytes = new Uint8Array(await request.arrayBuffer());
+  } catch {
+    return createErrorResponse(400, "Anfrage abgebrochen");
+  }
+  if (mp3Bytes.byteLength !== contentLength) {
+    return createErrorResponse(400, "Dateigröße stimmt nicht");
+  }
+  const bitrateScan = scanMp3Bitrates(mp3Bytes);
+  if (bitrateScan === null) return createErrorResponse(422, "Ungültige MP3-Datei");
+  if (bitrateScan.isVariableBitrate) return createErrorResponse(422, "MP3 mit variabler Bitrate");
+  return mp3Bytes;
 }
 
 async function putAndVerify(
@@ -576,7 +609,7 @@ async function putAndVerify(
   bucket: R2Bucket,
   bucketName: string,
   path: string,
-  body: ReadableStream,
+  body: ReadableStream | Uint8Array,
   sha256: string,
 ): Promise<Response> {
   let object: R2Object | null;
