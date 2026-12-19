@@ -40,6 +40,7 @@ Verwandte Repos:
 
 ```
 supabase/migrations/      Schema von Supabase als SQL
+supabase/tests/           Prüfungen für den SQL-Editor, nehmen am Ende alles zurück
 storage-worker/           Cloudflare Worker für die Dateien in R2
 storage-worker/test/      Tests des MP3-Scanners im Worker
 ```
@@ -56,7 +57,7 @@ storage-worker/test/      Tests des MP3-Scanners im Worker
   - `sheet_music` (`application/pdf`): Noten
   - Dateien heißen `<uuid>.mp3` bzw. `<uuid>.pdf`.
 - **Vault-Secret `ntfy_topic`:** Topic für die Benachrichtigung bei neuen und geänderten Songs. Fehlt es, schlägt jedes Anlegen und Ändern eines Songs fehl (außer wenn sich gar nichts ändert).
-- **Extensions:** `moddatetime` (pflegt `updated_at`), `pg_cron` (wartende Änderungen übernehmen), `pg_net` (ntfy).
+- **Extensions:** `moddatetime` (pflegt `updated_at`), `pg_cron` (wartende Änderungen übernehmen, abgelaufene Einträge zu ersetzten Dateien löschen), `pg_net` (ntfy).
 - **Admin:** Der Account des Geschäftspartners steht in `admin`. Phil arbeitet direkt im Dashboard. Die Entwicklerseite meldet sich mit einem Admin-Account an (`ADMIN_EMAIL` in ihrer `.env`). Ihr Board liegt nicht in Supabase, sondern auf dem Pi (siehe README von `zamaric-toolchain` → „Entwicklerseite“).
 
 ### Migrationen
@@ -90,6 +91,8 @@ Das Schema steht als SQL in `supabase/migrations/`. Jede Migration wird einmal i
 | `20261123130000_hardening_followup` | `update_song` schreibt Verlag und Link nur bei einer Änderung und meldet auch reine Verlag/Link-Änderungen und verworfene wartende Änderungen per ntfy; Freigabe-Frist und `notification.sent_at` mit `clock_timestamp()`; `is_clean_name` sperrt auch Zeilen- und Absatztrenner (U+2028/U+2029); keine Schreibrechte mehr für `anon`/`authenticated` auf `instrument_part` und den Sequenzen, auch nicht für künftige Tabellen und Sequenzen (`alter default privileges`) |
 | `20261123140000_content_checks` | `integrity_report(files)` mit neuen Prüfungen `song_without_content`, `duplicate_name_normalized`, `name_not_normalized`, `whitespace_in_name`, `default_level_missing`; `content_snapshot()` für die Inhaltsprüfung der Entwicklerseite |
 | `20261214120000_audio_conversion` | VBR-MP3 in CBR 320: Tabelle `audio_conversion`, `apply_audio_conversion()`, `record_audio_conversions()`, `revert_audio_conversions()`; `file_is_unused` schützt Originale 14 Tage und 1 Stunde |
+| `20261219120000_release_delay_switch` | [Schalter für die Wartezeit](#schalter-für-die-wartezeit) (`private.release_setting`, `is_release_delay_active()`), steht danach auf aus. `release_time`, `notify_new_song` und `update_song` geben dann sofort frei. Schon wartende Songs bleiben unberührt. Direkt danach `20261219150000_replaced_file_retention` einspielen und dazwischen nichts hochladen, sonst löscht das Aufräumen ersetzte Dateien sofort |
+| `20261219150000_replaced_file_retention` | [Ersetzte Dateien](#ersetzte-dateien) bleiben 24 Stunden liegen: `private.replaced_file`, Trigger auf `count_in`, `playback` und `sheet_music`, `file_is_unused` beachtet die Frist, Cron-Job `forget_expired_replaced_files` |
 
 ### Datenmodell
 
@@ -307,20 +310,43 @@ RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nichts.
 | `user_instrument` | eigene lesen, hinzufügen, entfernen | wie Angemeldete |
 | `admin` | nichts | nichts |
 | `notification` | nichts | lesen |
+| `private.release_setting` | nichts | nur den Stand über `is_release_delay_active()` |
+| `private.replaced_file` | nichts | nichts |
 | `audio_conversion` | nichts | lesen, schreiben nur über die Funktionen unter [Umwandlung in CBR 320](#umwandlung-in-cbr-320) |
 | Dateien in R2 (über den Storage-Worker) | jede Datei lesen | lesen, hochladen, auflisten, unbenutzte Dateien löschen |
 
 - Ändern oder Löschen von Inhalten darf niemand direkt über die API. `anon` und `authenticated` haben auf allen Tabellen außer `profiles` und `user_instrument` nur Leserechte. Schreiben dürfen sie nur, was die Policies erlauben: das eigene Profil ändern (`profiles`), eigene Instrumente hinzufügen und entfernen (`user_instrument`). Auf der View `instrument_part` haben sie nur Leserechte, auf den Sequenzen gar keine. Neue Tabellen, die `postgres` in `public` anlegt, bekommen für `anon` und `authenticated` nur Leserechte, neue Sequenzen gar keine (`alter default privileges` in `20261123130000_hardening_followup`). Admins ändern Songs nur über `update_song()`, die selbst prüft, was erlaubt ist. Alles andere macht Phil im Dashboard oder SQL-Editor, Dateien in R2 nur über den Storage-Worker.
-- **Unbenutzte Dateien** (`private.file_is_unused()`): keine Zeile zeigt auf sie (auch keine wartende), der Name hat die Form `<uuid>.mp3` / `<uuid>.pdf`, sie ist älter als eine Stunde, und sie ist kein Original einer MP3-Umwandlung der letzten 14 Tage und 1 Stunde (`audio_conversion.source_path`, nicht zurückgenommen; die Stunde ist Puffer zum 14-Tage-Fenster von `revert_audio_conversions()`). Nur solche Dateien dürfen Admins löschen. So erwischt das Aufräumen nie eine Datei, die gerade erst hochgeladen wird, und „Zurücknehmen“ findet seine Originale noch.
+- **Unbenutzte Dateien** (`private.file_is_unused()`): keine Zeile zeigt auf sie (auch keine wartende), der Name hat die Form `<uuid>.mp3` / `<uuid>.pdf`, sie ist älter als eine Stunde, in den letzten 24 Stunden hat keine Zeile aufgehört, auf sie zu zeigen (siehe [Ersetzte Dateien](#ersetzte-dateien)), und sie ist kein Original einer MP3-Umwandlung der letzten 14 Tage und 1 Stunde (`audio_conversion.source_path`, nicht zurückgenommen; die Stunde ist Puffer zum 14-Tage-Fenster von `revert_audio_conversions()`). Nur solche Dateien dürfen Admins löschen. So erwischt das Aufräumen nie eine Datei, die gerade erst hochgeladen wird, und „Zurücknehmen“ findet seine Originale noch.
 - Kategorien, Level, Instrumente und Stimmen pflegt nur Phil.
-- Hilfsfunktionen liegen im Schema `private` und sind nicht über die API aufrufbar: `is_admin()`, `is_clean_name()`, `song_is_approved()`, `playback_is_approved()`, `file_is_unused()`, `release_time()`, `send_ntfy()`, `apply_song_changes()`, `apply_due_song_changes()`, `file_rows()` (alle Datei-Zeilen mit Bucket, für die Prüfungen der Entwicklerseite).
+- Hilfsfunktionen liegen im Schema `private` und sind nicht über die API aufrufbar: `is_admin()`, `is_clean_name()`, `song_is_approved()`, `playback_is_approved()`, `file_is_unused()`, `release_time()`, `is_release_delay_active()`, `send_ntfy()`, `apply_song_changes()`, `apply_due_song_changes()`, `remember_replaced_file()`, `forget_expired_replaced_files()`, `file_rows()` (alle Datei-Zeilen mit Bucket, für die Prüfungen der Entwicklerseite).
 
 ### Freigabe und Benachrichtigung
+
+Die vier Punkte beschreiben den Stand mit aktiver Wartezeit. Bis zum Launch ist sie aus, siehe [Schalter für die Wartezeit](#schalter-für-die-wartezeit).
 
 1. Beim Anlegen setzt der Trigger `song_prepare_new` `created_at` auf jetzt und rechnet `release_at` mit `private.release_time()` aus: der erste Zeitpunkt um 4 Uhr (Europe/Berlin), der mindestens 24 Stunden nach dem Upload und nicht vor dem Wunschtag liegt.
 2. Ab `release_at` ist der Song in der App sichtbar. Dafür läuft kein Job, die Leserechte vergleichen nur mit der aktuellen Zeit.
 3. Der Trigger `song_notify_new` schickt über `pg_net` eine Nachricht an ntfy.sh: Song, Kategorie, Upload-Zeitpunkt und Freigabe. `pg_net` sendet erst nach dem Commit, scheitert das Anlegen, geht also nichts raus. `private.send_ntfy()` schreibt jede Nachricht zusätzlich mit der `request_id` von `pg_net` in `notification` (scheitert das Anlegen, verschwindet auch diese Zeile). Das Topic steht nur im Vault, ntfy.sh selbst hebt Nachrichten nur 12 Stunden auf.
 4. Änderungen an einem freigegebenen Song warten genauso (gleiche Regel, eigenes `release_at` an den Zeilen) und übernimmt der Cron-Job `apply_song_changes`. Wartet der Song selbst noch, gelten Änderungen sofort, seine Freigabe rückt aber auf frühestens 24 Stunden nach der Änderung (wieder um 4 Uhr). Verlag und Link gelten immer sofort.
+
+#### Schalter für die Wartezeit
+
+`private.release_setting` hat genau eine Zeile mit `is_delay_active`. Fehlt sie, gilt die Wartezeit. Über die API kann niemand die Tabelle lesen oder ändern. Das Upload-Tool fragt den Stand mit `public.is_release_delay_active()` ab (nur Admins, sonst `forbidden`).
+
+Ist die Wartezeit aus:
+
+- Ein neuer Song ohne gewählten Tag ist mit dem Ende von `import_song` freigegeben, eine Änderung an einem freigegebenen Song übernimmt `update_song` in derselben Transaktion. Kein Cron-Lauf nötig, `content_version()` ändert sich wie nach einer Freigabe durch den Cron.
+- Ein gewählter späterer Tag gilt weiter: Freigabe um 4 Uhr, frühestens die nächste nach dem Upload. Eine Änderung an einem noch wartenden Song gilt sofort, sein Termin bleibt.
+- Die Nachrichten heißen „Neuer Song sofort freigegeben“ und „Song geändert, sofort freigegeben“. Sie kommen, wenn der Inhalt schon sichtbar ist: Vorher prüfen geht in dieser Zeit nicht.
+- Rechte, RLS und alle Prüfungen bleiben gleich. Eine ersetzte Datei bleibt 24 Stunden in R2 (siehe [Ersetzte Dateien](#ersetzte-dateien)). Eine falsche Änderung lässt sich so lange zurückholen, und eine offene App kann die alte Datei bis zu ihrem nächsten Abgleich noch laden.
+
+**Zum Launch wieder einschalten** (im SQL-Editor, ohne Neubau der Container):
+
+```sql
+update private.release_setting set is_delay_active = true where id;
+```
+
+Danach gelten wieder 24 Stunden, 4 Uhr und die alten Nachrichten. Schon Freigegebenes bleibt sichtbar. `supabase/tests/release_delay_switch.sql` prüft beide Stände und das Zurückschalten an Testsongs und nimmt am Ende alles zurück.
 
 **Früher freigeben** (im SQL-Editor):
 
@@ -350,6 +376,89 @@ begin
 end $$;
 ```
 
+#### Ersetzte Dateien
+
+Zeigt eine Zeile in `count_in`, `playback` oder `sheet_music` nicht mehr auf ihre Datei, merkt sich ein Trigger die Datei in `private.replaced_file` (Dateiname, Tabelle, ID der Zeile, Prüfsumme, Länge, Zeitpunkt). Das gilt für jede Ursache: sofortige Änderung, Freigabe durch den Cron, Änderung an einem wartenden Song, verworfene wartende Änderung, MP3-Umwandlung, gelöschte Zeile und SQL von Hand, unabhängig vom Schalter für die Wartezeit. Ausgenommen sind nur `truncate` und hochgeladene Dateien, auf die nie eine Zeile gezeigt hat (gescheiterter Upload): Für sie gilt weiter eine Stunde.
+
+- 24 Stunden lang meldet `unused_files(files)` die Datei nicht. Damit lehnt auch der Storage-Worker das Löschen ab, und die Entwicklerseite führt sie nicht unter „Unbenutzte Dateien“. Der Speicherverbrauch zählt sie mit.
+- Danach löscht sie das Aufräumen nach dem nächsten Upload oder der Knopf „Löschen“ auf der Entwicklerseite. Bis dahin bleibt sie liegen.
+- Bekommt eine bestehende Zeile die Datei wieder, verschwindet der Eintrag. Bei einer von Hand neu eingefügten Zeile bleibt er bis zum Ablauf stehen, gelöscht wird die benutzte Datei trotzdem nicht. Abgelaufene Einträge löscht der Cron-Job `forget_expired_replaced_files` täglich um 3:30 Uhr UTC.
+
+**Was sich noch zurückholen lässt** (im SQL-Editor, neueste zuerst). Ohne Song ist die Zeile gelöscht, etwa bei einer verworfenen Änderung. Dann gibt es nur noch die Datei:
+
+```sql
+select
+    replaced.replaced_at,
+    category.name as category,
+    song.name as song,
+    replaced.table_name,
+    coalesce(playback.type, count_in.name, concat_ws(' ', part.name, part.transposition, level.name)) as entry,
+    replaced.path
+from private.replaced_file as replaced
+left join playback on replaced.table_name = 'playback' and playback.id = replaced.row_id
+left join count_in on replaced.table_name = 'count_in' and count_in.id = replaced.row_id
+left join sheet_music on replaced.table_name = 'sheet_music' and sheet_music.id = replaced.row_id
+left join part on part.id = sheet_music.part_id
+left join level on level.id = sheet_music.level_id
+left join song on song.id = coalesce(playback.song_id, count_in.song_id, sheet_music.song_id)
+left join category on category.id = song.category_id
+where replaced.replaced_at > now() - interval '24 hours'
+order by replaced.replaced_at desc;
+```
+
+Die Liste nennt jede Fassung, die in den letzten 24 Stunden ersetzt wurde, auch nach mehreren Änderungen hintereinander. In die Blöcke unten kommt der Dateiname aus der Spalte `path`. Die Ausgabe nennt Song und Eintrag zur Kontrolle, die gerade abgelöste Datei steht danach selbst in der Liste.
+
+**Ein Playback zurückholen.** Buchstaben und Sichtbarkeit bleiben die der neuen Fassung. Kommt keine Zeile zurück, hat sich nichts geändert: Entweder stimmt der Dateiname nicht, oder der Eintrag ist abgelaufen, oder es wartet eine Änderung an dem Playback, oder ein Buchstabe liegt hinter dem Ende der alten Datei:
+
+```sql
+update playback
+set path = replaced.path, sha256 = replaced.sha256, duration_ms = replaced.duration_ms
+from private.replaced_file as replaced, song
+where replaced.path = '….mp3'
+    and replaced.table_name = 'playback'
+    and replaced.replaced_at > now() - interval '24 hours'
+    and playback.id = replaced.row_id
+    and song.id = playback.song_id
+    and playback.release_at is null
+    and not exists (select 1 from playback as pending where pending.replaces_id = playback.id)
+    and not exists (select 1 from letter where letter.playback_id = playback.id and letter.position_ms > replaced.duration_ms)
+returning song.name as song, playback.type, playback.path;
+```
+
+**Einen Einzähler zurückholen.** Keine Zeile heißt: Der Dateiname stimmt nicht, der Eintrag ist abgelaufen oder es wartet eine Änderung an dem Einzähler:
+
+```sql
+update count_in
+set path = replaced.path, sha256 = replaced.sha256, duration_ms = replaced.duration_ms
+from private.replaced_file as replaced, song
+where replaced.path = '….mp3'
+    and replaced.table_name = 'count_in'
+    and replaced.replaced_at > now() - interval '24 hours'
+    and count_in.id = replaced.row_id
+    and song.id = count_in.song_id
+    and count_in.release_at is null
+    and not exists (select 1 from count_in as pending where pending.replaces_id = count_in.id)
+returning song.name as song, count_in.name, count_in.path;
+```
+
+**Noten zurückholen.** Eine wartende Änderung an denselben Noten kommt zu ihrem Termin trotzdem:
+
+```sql
+update sheet_music
+set path = replaced.path, sha256 = replaced.sha256
+from private.replaced_file as replaced, song, part
+where replaced.path = '….pdf'
+    and replaced.table_name = 'sheet_music'
+    and replaced.replaced_at > now() - interval '24 hours'
+    and sheet_music.id = replaced.row_id
+    and song.id = sheet_music.song_id
+    and part.id = sheet_music.part_id
+    and sheet_music.release_at is null
+returning song.name as song, part.name, part.transposition, sheet_music.path;
+```
+
+`supabase/tests/replaced_file_retention.sql` prüft Frist, Ursachen, Zurückholen und Rechte an Testsongs und nimmt am Ende alles zurück.
+
 ### `import_song`
 
 `public.import_song(payload jsonb) returns bigint` legt einen ganzen Song in einer Transaktion an. Das Upload-Tool ruft sie auf, das Manifest steht in der README von `zamaric-toolchain` unter „POST /api/upload“.
@@ -375,6 +484,7 @@ end $$;
 - Ein Playback ohne `path` behält seine MP3 (nur Buchstaben, Sichtbarkeit oder Schreibweise ändern sich). Länge und Prüfsumme kommen dann aus der alten Zeile.
 - Buchstaben verweisen erst auf einen Einzähler aus dieser Änderung, sonst auf einen sichtbaren.
 - Wartet der Song noch auf seine erste Freigabe, übernimmt sie die Änderung sofort, schiebt die Freigabe des Songs auf den ersten 4-Uhr-Termin mindestens 24 Stunden später (ein späterer Termin bleibt) und gibt die neue Freigabe zurück. So kann nichts kurz vor der Veröffentlichung unbemerkt dazukommen.
+- Ist die [Wartezeit](#schalter-für-die-wartezeit) aus und kein späterer Tag gewählt, übernimmt sie die Änderung an einem freigegebenen Song sofort und gibt die aktuelle Zeit zurück. Bei einem wartenden Song bleibt der Termin stehen.
 - Schickt eine ntfy-Nachricht pro Aufruf mit der Zahl der neuen oder geänderten Noten, Playbacks und Einzähler und, falls geändert, dem neuen Verlag und Link. Ändern sich nur Verlag oder Link oder wird eine wartende Änderung ohne Ersatz verworfen, kommt eine eigene Nachricht („Verlag oder Link geändert“ bzw. „Wartende Änderung verworfen“; bei beidem zusammen „Wartende Änderung verworfen“ mit Verlag und Link im Text). Ändert sich gar nichts, kommt keine.
 - Fehler: `forbidden`, `invalid_manifest` (falsche Form, Song fehlt, Playback ohne `path` ohne Vorlage, Buchstaben nicht streng aufsteigend oder hinter der Länge, Einzähler fehlt, `instrument_ids` passen nicht zu `instrument_mode` oder sind doppelt, Regel der Tabellen verletzt).
 
