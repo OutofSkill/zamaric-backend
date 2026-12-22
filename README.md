@@ -324,11 +324,11 @@ RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nur die [Mindest
 
 ### Mindestversion
 
-`private.app_release` hat je eine Zeile für `android` und `ios`: `minimum_build` ist die älteste Buildnummer, die noch abgleichen darf, `download_url` der Link hinter „Aktualisieren“ (nur `https`, leer = Hinweis ohne Knopf). Die App liest beides mit `public.app_release(platform_name)`, auch ohne Anmeldung, damit alte Apps den Hinweis noch bekommen, wenn ihr Account nicht mehr gilt. Ändern geht nur im SQL-Editor:
+`private.app_release` hat je eine Zeile für `android` und `ios`: `minimum_build` ist die älteste Buildnummer, die noch abgleichen darf (aus dem Tag übersetzt: X·10000 + Y·100 + Z, `v0.2.1` → 201, siehe README der App → Version), `download_url` der Link hinter „Aktualisieren“ (nur `https`, leer = Hinweis ohne Knopf). Die App liest beides mit `public.app_release(platform_name)`, auch ohne Anmeldung, damit alte Apps den Hinweis noch bekommen, wenn ihr Account nicht mehr gilt. Ändern geht nur im SQL-Editor:
 
 ```sql
 update private.app_release
-set minimum_build = 5, download_url = 'https://…'
+set minimum_build = 201, download_url = 'https://…'
 where platform = 'android';
 ```
 
