@@ -93,6 +93,7 @@ Das Schema steht als SQL in `supabase/migrations/`. Jede Migration wird einmal i
 | `20261214120000_audio_conversion` | VBR-MP3 in CBR 320: Tabelle `audio_conversion`, `apply_audio_conversion()`, `record_audio_conversions()`, `revert_audio_conversions()`; `file_is_unused` schützt Originale 14 Tage und 1 Stunde |
 | `20261219120000_release_delay_switch` | [Schalter für die Wartezeit](#schalter-für-die-wartezeit) (`private.release_setting`, `is_release_delay_active()`), steht danach auf aus. `release_time`, `notify_new_song` und `update_song` geben dann sofort frei. Schon wartende Songs bleiben unberührt. Direkt danach `20261219150000_replaced_file_retention` einspielen und dazwischen nichts hochladen, sonst löscht das Aufräumen ersetzte Dateien sofort |
 | `20261219150000_replaced_file_retention` | [Ersetzte Dateien](#ersetzte-dateien) bleiben 24 Stunden liegen: `private.replaced_file`, Trigger auf `count_in`, `playback` und `sheet_music`, `file_is_unused` beachtet die Frist, Cron-Job `forget_expired_replaced_files` |
+| `20261221120000_app_release` | [Mindestversion](#mindestversion) der App: `private.app_release`, `app_release(platform_name)` auch ohne Anmeldung |
 
 ### Datenmodell
 
@@ -300,7 +301,7 @@ Gehört nicht zu den Inhalten der App, `content_version()` und der Sync lesen si
 
 ### Rechte (RLS)
 
-RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nichts.
+RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nur die [Mindestversion](#mindestversion) über `app_release()`, sonst nichts.
 
 | Was | Angemeldete | Admins |
 |---|---|---|
@@ -312,6 +313,7 @@ RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nichts.
 | `notification` | nichts | lesen |
 | `private.release_setting` | nichts | nur den Stand über `is_release_delay_active()` |
 | `private.replaced_file` | nichts | nichts |
+| `private.app_release` | nur über `app_release()` lesen, auch ohne Anmeldung | wie Angemeldete |
 | `audio_conversion` | nichts | lesen, schreiben nur über die Funktionen unter [Umwandlung in CBR 320](#umwandlung-in-cbr-320) |
 | Dateien in R2 (über den Storage-Worker) | jede Datei lesen | lesen, hochladen, auflisten, unbenutzte Dateien löschen |
 
@@ -319,6 +321,18 @@ RLS ist auf jeder Tabelle an. Ohne Anmeldung (`anon`) sieht man nichts.
 - **Unbenutzte Dateien** (`private.file_is_unused()`): keine Zeile zeigt auf sie (auch keine wartende), der Name hat die Form `<uuid>.mp3` / `<uuid>.pdf`, sie ist älter als eine Stunde, in den letzten 24 Stunden hat keine Zeile aufgehört, auf sie zu zeigen (siehe [Ersetzte Dateien](#ersetzte-dateien)), und sie ist kein Original einer MP3-Umwandlung der letzten 14 Tage und 1 Stunde (`audio_conversion.source_path`, nicht zurückgenommen; die Stunde ist Puffer zum 14-Tage-Fenster von `revert_audio_conversions()`). Nur solche Dateien dürfen Admins löschen. So erwischt das Aufräumen nie eine Datei, die gerade erst hochgeladen wird, und „Zurücknehmen“ findet seine Originale noch.
 - Kategorien, Level, Instrumente und Stimmen pflegt nur Phil.
 - Hilfsfunktionen liegen im Schema `private` und sind nicht über die API aufrufbar: `is_admin()`, `is_clean_name()`, `song_is_approved()`, `playback_is_approved()`, `file_is_unused()`, `release_time()`, `is_release_delay_active()`, `send_ntfy()`, `apply_song_changes()`, `apply_due_song_changes()`, `remember_replaced_file()`, `forget_expired_replaced_files()`, `file_rows()` (alle Datei-Zeilen mit Bucket, für die Prüfungen der Entwicklerseite).
+
+### Mindestversion
+
+`private.app_release` hat je eine Zeile für `android` und `ios`: `minimum_build` ist die älteste Buildnummer, die noch abgleichen darf, `download_url` der Link hinter „Aktualisieren“ (nur `https`, leer = Hinweis ohne Knopf). Die App liest beides mit `public.app_release(platform_name)`, auch ohne Anmeldung, damit alte Apps den Hinweis noch bekommen, wenn ihr Account nicht mehr gilt. Ändern geht nur im SQL-Editor:
+
+```sql
+update private.app_release
+set minimum_build = 5, download_url = 'https://…'
+where platform = 'android';
+```
+
+`supabase/tests/app_release.sql` prüft Regeln und Rechte und nimmt am Ende alles zurück.
 
 ### Freigabe und Benachrichtigung
 
