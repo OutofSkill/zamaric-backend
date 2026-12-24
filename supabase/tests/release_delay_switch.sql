@@ -82,6 +82,10 @@ begin
     perform pg_temp.check_case(admin_id is not null, 'es gibt einen Admin');
     perform pg_temp.sign_in(admin_id);
 
+    -- Normaler Account, seit 20261222120000_accounts nur mit Freischaltung
+    insert into auth.users (id) values (outsider_id);
+    update public.profiles set is_approved = true where id = outsider_id;
+
     -- aus, an, wieder aus
     foreach should_wait in array array[false, true, false] loop
         update private.release_setting set is_delay_active = should_wait where id;

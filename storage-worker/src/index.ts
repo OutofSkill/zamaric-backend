@@ -3,6 +3,7 @@ import { createLocalJWKSet, jwtVerify, type JSONWebKeySet, type JWTPayload } fro
 
 // Eigene Dateien
 import { scanMp3Bitrates } from "./mp3_bitrate_scan.js";
+import { isApprovedPayload } from "./token_approval.js";
 
 // Konfiguration
 interface Env {
@@ -40,6 +41,7 @@ const storageHealthLifetimeMilliseconds = 30 * 1000; // Cache-Dauer eines erfolg
 const signatureClockSkewSeconds = 60; // Toleranz für abweichende Uhren
 const userAgent = "zamaric-storage-worker/1.0"; // User-Agent für Anfragen an Supabase
 const keySetUnavailableRejection = "key_set_unavailable"; // Ablehnungsgrund bei nicht ladbarem Schlüsselsatz
+const notApprovedRejection = "not_approved"; // Ablehnungsgrund bei Token ohne Freischaltung
 
 // Zwischenspeicher
 let keySet: ReturnType<typeof createLocalJWKSet> | undefined; // Gecachter öffentlicher Schlüsselsatz von Supabase
@@ -139,8 +141,7 @@ async function findLoginRejection(request: Request, env: Env): Promise<string | 
   const token = readBearerToken(request);
   if (token === null) return "missing_token";
   try {
-    await verifyToken(token, env);
-    return null;
+    return isApprovedPayload(await verifyToken(token, env)) ? null : notApprovedRejection;
   } catch (error) {
     if (error instanceof KeySetUnavailable) return keySetUnavailableRejection;
     const code =
@@ -163,7 +164,7 @@ function readBearerToken(request: Request): string | null {
   return match === null ? null : match[1];
 }
 
-async function verifyToken(token: string, env: Env): Promise<void> {
+async function verifyToken(token: string, env: Env): Promise<JWTPayload> {
   const options = {
     issuer: `${getSupabaseBaseUrl(env)}/auth/v1`,
     audience: "authenticated",
@@ -186,6 +187,7 @@ async function verifyToken(token: string, env: Env): Promise<void> {
   if (payload.role !== "authenticated" || payload.is_anonymous === true) {
     throw new Error("Kein angemeldeter Nutzer");
   }
+  return payload;
 }
 
 async function getKeySet(
@@ -223,9 +225,11 @@ async function getKeySet(
 }
 
 function createLoginRejectionResponse(rejection: string): Response {
-  return rejection === keySetUnavailableRejection
-    ? createErrorResponse(502, "Supabase nicht erreichbar")
-    : createLoginErrorResponse();
+  if (rejection === keySetUnavailableRejection) {
+    return createErrorResponse(502, "Supabase nicht erreichbar");
+  }
+  if (rejection === notApprovedRejection) return createErrorResponse(403, "Nicht freigeschaltet");
+  return createLoginErrorResponse();
 }
 
 /** Baut die 401-Antwort für fehlende oder ungültige Logins */
